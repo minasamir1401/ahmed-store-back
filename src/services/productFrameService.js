@@ -153,6 +153,15 @@ async function frameUploadedProductImage(input, uploadsDir = UPLOADS_DIR) {
 
 async function verifyOutput(file) {
   const metadata = await sharp(file).metadata();
+  if (file.endsWith('.webp')) {
+    const validDims =
+      (metadata.width === TEMPLATE_WIDTH && metadata.height === TEMPLATE_HEIGHT) ||
+      (metadata.width === FRAME_WIDTH && metadata.height === FRAME_HEIGHT);
+    if (metadata.format !== 'webp' || !validDims) {
+      throw new Error('The saved product frame is not a valid portrait WebP.');
+    }
+    return;
+  }
   const legacy = path.basename(file).startsWith('v2-');
   const width = legacy ? TEMPLATE_WIDTH : FRAME_WIDTH;
   const height = legacy ? TEMPLATE_HEIGHT : FRAME_HEIGHT;
@@ -179,7 +188,7 @@ async function removeReplacedUploads(prisma, pending, uploadsDir) {
       UNION ALL SELECT concat_ws(' ', image, "side1Image", "side2Image", "prod1Image", "prod2Image", "prod3Image", "prod4Image", slides) FROM "Hero"
       UNION ALL SELECT image FROM "OrderItem"
       UNION ALL SELECT cart FROM "User"
-      UNION ALL SELECT value FROM "Setting" WHERE key NOT IN (${FRAME_JOB_KEY}, ${FRAME_REVIEW_KEY})
+      UNION ALL SELECT value FROM "Setting" WHERE key NOT IN (${FRAME_JOB_KEY}, ${FRAME_REVIEW_KEY}, 'image-webp-opt:v1', 'image-webp-opt-review:v1')
     )
     SELECT DISTINCT candidates.name FROM refs JOIN candidates
     ON strpos(lower(refs.value), lower(candidates.name)) > 0

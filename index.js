@@ -25,6 +25,7 @@ const { serveCatalogProductImage } = require('./src/services/catalogImageService
 const { BANNER_IMAGE_ERROR, createProductArtworkGuard, hideProductArtwork } = require('./src/services/productArtworkService');
 const { parseProductImages } = require('./src/utils/productImages');
 const { FRAME_JOB_KEY, FRAME_REVIEW_KEY, FrameSourceError, createProductFrameService, frameUploadedProductImage } = require('./src/services/productFrameService');
+const { createImageWebpOptimizationService } = require('./src/services/imageWebpOptimizationService');
 const { retiredUploadHandler } = require('./src/utils/productFrameFiles');
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -45,6 +46,7 @@ app.use(compression());
 app.set('trust proxy', 1);
 const prisma = new PrismaClient();
 const productFrames = createProductFrameService(prisma);
+const imageWebpOptimizer = createImageWebpOptimizationService(prisma);
 const getProductArtwork = createProductArtworkGuard(prisma);
 
 async function hasProductBanner(image, images) {
@@ -556,8 +558,15 @@ app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '1mb' }));
 app.use(express.urlencoded({ limit: process.env.FORM_BODY_LIMIT || '1mb', extended: true }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
   maxAge: '7d',
-  setHeaders: (res) => {
-    res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+  setHeaders: (res, filePath) => {
+    const normalized = String(filePath || '').replace(/\\/g, '/');
+    const isImmutable = normalized.includes('/product-frames/') || /-w[a-f0-9]{12}\.webp$/i.test(normalized);
+    res.setHeader(
+      'Cache-Control',
+      isImmutable
+        ? 'public, max-age=31536000, immutable'
+        : 'public, max-age=604800, stale-while-revalidate=86400'
+    );
     res.setHeader('X-Robots-Tag', 'index, follow');
   }
 }));
@@ -2215,6 +2224,35 @@ app.post('/api/admin/settings', adminAuthenticate, async (req, res) => {
   }
 });
 
+app.get('/api/admin/settings/image-webp', adminAuthenticate, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    if (req.query.reviewPage !== undefined) {
+      const page = Number(req.query.reviewPage);
+      if (!Number.isSafeInteger(page) || page < 1) return res.status(400).json({ error: 'رقم صفحة المراجعة غير صالح.' });
+      return res.json(await imageWebpOptimizer.review(page));
+    }
+    res.json(await imageWebpOptimizer.status());
+  } catch (error) {
+    sendSafeError(res, error);
+  }
+});
+
+app.post('/api/admin/settings/image-webp', adminAuthenticate, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const revision = req.body?.revision;
+  if (revision !== null && (typeof revision !== 'string' || !/^[a-f0-9-]{36}$/.test(revision))) {
+    return res.status(400).json({ error: 'حدّث حالة التحويل وحاول مرة أخرى.' });
+  }
+  try {
+    const all = typeof req.body?.all === 'boolean' ? req.body.all : undefined;
+    const job = await imageWebpOptimizer.start(revision, all);
+    res.status(job.status === 'running' ? 202 : 200).json(job);
+  } catch (error) {
+    sendSafeError(res, error);
+  }
+});
+
 // ── Pixel & Analytics Endpoints ──────────────────
 app.post('/api/pixel-events', pixelLimiter, async (req, res) => {
   try {
@@ -2935,11 +2973,6 @@ app.get('/api/products', async (req, res) => {
       brand: { select: { id: true, name: true, nameEn: true, image: true } }
     };
 
-    const maxPriceAggregate = await prisma.product.aggregate({
-      _max: { price: true }
-    });
-    const maxProductPrice = maxPriceAggregate._max.price || 5000;
-
     const findArgs = {
       where,
       skip,
@@ -2956,10 +2989,12 @@ app.get('/api/products', async (req, res) => {
       )
     };
 
-    const [products, total] = await prisma.$transaction([
+    const [products, total, maxPriceAggregate] = await Promise.all([
       prisma.product.findMany(findArgs),
-      prisma.product.count({ where })
+      prisma.product.count({ where }),
+      isLegacyList ? Promise.resolve(null) : prisma.product.aggregate({ _max: { price: true } }),
     ]);
+    const maxProductPrice = maxPriceAggregate?._max?.price || 5000;
 
     const { excludes } = await getProductArtwork();
     const items = products.map(product => hideProductArtwork(product, excludes));
@@ -3850,6 +3885,32 @@ app.post('/api/orders/:id/ship', adminAuthenticate, async (req, res) => {
 
 // ── Backup & Restore Endpoints ────────────────────────────────
 const { generateFullStoreBackup, restoreFullStoreBackup } = require('./src/services/backupService');
+const { generateProductImageAudit, REPORT_TYPE } = require('./src/services/productImageAuditService');
+
+let productImageAudit;
+app.get('/api/admin/settings/product-image-audit', adminAuthenticate, async (_req, res) => {
+  try {
+    if (!productImageAudit) {
+      productImageAudit = generateProductImageAudit(prisma, { siteUrl: SITE_URL })
+        .finally(() => { productImageAudit = null; });
+    }
+    const report = await productImageAudit;
+    const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date());
+    res.set({
+      'Content-Type': REPORT_TYPE,
+      'Content-Disposition': `attachment; filename="vitahub-product-image-audit-${date}.xlsx"`,
+      'Content-Length': report.buffer.length,
+      'Cache-Control': 'no-store',
+      'Access-Control-Expose-Headers': 'X-Audit-Total, X-Audit-Affected, X-Audit-Review',
+      'X-Audit-Total': String(report.total),
+      'X-Audit-Affected': String(report.affected),
+      'X-Audit-Review': String(report.reviewOnly),
+    });
+    res.send(report.buffer);
+  } catch (error) {
+    sendSafeError(res, error, 'تعذر فحص صور المنتجات.');
+  }
+});
 
 app.get('/api/admin/backup', adminAuthenticate, async (req, res) => {
   try {

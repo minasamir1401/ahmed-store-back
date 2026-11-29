@@ -42,6 +42,9 @@ const parseDbImageUrl = (url) => {
 const isDbImageUrl = (url) => Boolean(parseDbImageUrl(url));
 
 const sharp = require('sharp');
+sharp.cache({ memory: 32, files: 0, items: 50 });
+
+const WEBP_UPLOAD_OPTIONS = { quality: 84, effort: 4, smartSubsample: true };
 
 const optimizeImage = async (file, type) => {
   const extension = path.extname(file.originalname).replace('.', '') || 'jpg';
@@ -58,45 +61,76 @@ const optimizeImage = async (file, type) => {
   let finalBuffer = file.buffer;
   let finalWidth = null;
   let finalHeight = null;
+  let finalExtension = extension.toLowerCase();
 
   if (type === 'side-banner') {
     try {
-      console.log('Resizing uploaded side-banner image to 800x400 using sharp...');
-      finalBuffer = await sharp(file.buffer)
+      const { data, info } = await sharp(file.buffer)
+        .rotate()
+        .toColourspace('srgb')
         .resize(800, 400, {
           fit: 'cover',
           position: 'center'
         })
-        .toBuffer();
-      finalWidth = 800;
-      finalHeight = 400;
+        .webp(WEBP_UPLOAD_OPTIONS)
+        .toBuffer({ resolveWithObject: true });
+      finalBuffer = data;
+      finalWidth = info.width || 800;
+      finalHeight = info.height || 400;
+      detectedMime = 'image/webp';
+      finalExtension = 'webp';
     } catch (sharpError) {
-      console.error('Failed to resize image with sharp:', sharpError);
+      console.error('Failed to optimize side-banner image with sharp:', sharpError);
     }
   } else if (type === 'slider') {
     try {
-      console.log('Resizing uploaded slider image to 1200x600 using sharp...');
-      finalBuffer = await sharp(file.buffer)
+      const { data, info } = await sharp(file.buffer)
+        .rotate()
+        .toColourspace('srgb')
         .resize(1200, 600, {
           fit: 'cover',
           position: 'center'
         })
-        .toBuffer();
-      finalWidth = 1200;
-      finalHeight = 600;
+        .webp(WEBP_UPLOAD_OPTIONS)
+        .toBuffer({ resolveWithObject: true });
+      finalBuffer = data;
+      finalWidth = info.width || 1200;
+      finalHeight = info.height || 600;
+      detectedMime = 'image/webp';
+      finalExtension = 'webp';
     } catch (sharpError) {
-      console.error('Failed to resize slider image with sharp:', sharpError);
+      console.error('Failed to optimize slider image with sharp:', sharpError);
+    }
+  } else if (detectedMime !== 'image/webp') {
+    try {
+      const image = sharp(file.buffer, { limitInputPixels: 32_000_000 });
+      const meta = await image.metadata();
+      if (!meta.pages || meta.pages <= 1) {
+        const { data, info } = await image
+          .rotate()
+          .toColourspace('srgb')
+          .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+          .webp(WEBP_UPLOAD_OPTIONS)
+          .toBuffer({ resolveWithObject: true });
+        finalBuffer = data;
+        finalWidth = info.width || null;
+        finalHeight = info.height || null;
+        detectedMime = 'image/webp';
+        finalExtension = 'webp';
+      }
+    } catch (sharpError) {
+      console.error('Failed to optimize image to WebP with sharp:', sharpError);
     }
   }
 
   return {
     data: finalBuffer,
-    thumbnailData: null, // Let it fallback to full image for speed
+    thumbnailData: null,
     mimeType: detectedMime,
     width: finalWidth,
     height: finalHeight,
     size: finalBuffer.length,
-    extension: extension.toLowerCase()
+    extension: finalExtension
   };
 };
 

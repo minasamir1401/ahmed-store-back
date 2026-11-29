@@ -3,7 +3,7 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 
 const UPLOADS_DIR = path.resolve(__dirname, '../../uploads');
-const FRAME_URL_PATTERN = /^\/uploads\/product-frames\/v[23]-[a-f0-9]{64}\.jpg$/;
+const FRAME_URL_PATTERN = /^\/uploads\/product-frames\/v[23]-[a-f0-9]{64}\.(?:jpg|webp)$/;
 
 function localUploadName(source) {
   if (typeof source !== 'string' || !source.trim()) return null;
@@ -35,10 +35,17 @@ function aliasPath(uploadsDir, name) {
   return path.join(uploadsDir, '.product-frame-aliases', createHash('sha256').update(name).digest('hex'));
 }
 
+function resolveUploadTarget(target, uploadsDir = UPLOADS_DIR) {
+  const framed = framedPath(target, uploadsDir);
+  if (framed) return framed;
+  const name = localUploadName(target);
+  return name ? path.join(uploadsDir, name) : null;
+}
+
 async function readFrameAlias(uploadsDir, name) {
   try {
     const target = await fs.readFile(aliasPath(uploadsDir, name), 'utf8');
-    return framedPath(target, uploadsDir) ? target : null;
+    return resolveUploadTarget(target, uploadsDir) ? target : null;
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -59,16 +66,39 @@ async function writeAtomic(file, contents) {
 function retiredUploadHandler(uploadsDir = UPLOADS_DIR) {
   return async (req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    const framedJpgMatch = req.path.match(/^\/product-frames\/(v[23]-[a-f0-9]{64})\.jpg$/);
+    if (framedJpgMatch) {
+      const webpFile = path.join(uploadsDir, 'product-frames', `${framedJpgMatch[1]}.webp`);
+      try {
+        await fs.access(webpFile);
+        res.setHeader('X-Robots-Tag', 'index, follow');
+        return res.sendFile(webpFile, { maxAge: '365d', immutable: true });
+      } catch (error) {
+        if (error.code !== 'ENOENT') return next(error);
+      }
+      return next();
+    }
     const name = localUploadName(`/uploads${req.path}`);
     if (!name) return next();
     try {
       const target = await readFrameAlias(uploadsDir, name);
-      if (!target) return next();
-      return res.sendFile(framedPath(target, uploadsDir), { maxAge: '7d' });
+      const resolved = target && resolveUploadTarget(target, uploadsDir);
+      if (!resolved) return next();
+      return res.sendFile(resolved, { maxAge: '30d' });
     } catch (error) {
       return next(error);
     }
   };
 }
 
-module.exports = { UPLOADS_DIR, localUploadName, framedPath, aliasPath, readFrameAlias, writeAtomic, retiredUploadHandler };
+module.exports = {
+  UPLOADS_DIR,
+  FRAME_URL_PATTERN,
+  localUploadName,
+  framedPath,
+  resolveUploadTarget,
+  aliasPath,
+  readFrameAlias,
+  writeAtomic,
+  retiredUploadHandler,
+};

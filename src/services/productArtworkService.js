@@ -75,6 +75,8 @@ async function loadProductArtwork(prisma, { uploadsDir = UPLOADS_DIR, frameDiges
   for (const hash of LEGACY_BANNER_RENDER_HASHES) {
     excluded.add(`/uploads/product-frames/v2-${hash}.jpg`);
     excluded.add(`/uploads/product-frames/v3-${hash}.jpg`);
+    excluded.add(`/uploads/product-frames/v2-${hash}.webp`);
+    excluded.add(`/uploads/product-frames/v3-${hash}.webp`);
   }
   const digest = frameDigest || (defaultFrameDigest ||= createHash('sha256').update(await fs.readFile(FRAME_TEMPLATE)).digest());
   const inputHashes = new Set();
@@ -88,6 +90,8 @@ async function loadProductArtwork(prisma, { uploadsDir = UPLOADS_DIR, frameDiges
       inputHashes.add(createHash('sha256').update(bytes).digest('hex'));
       excluded.add(`/uploads/product-frames/v2-${renderedHash}.jpg`);
       excluded.add(`/uploads/product-frames/v3-${renderedHash}.jpg`);
+      excluded.add(`/uploads/product-frames/v2-${renderedHash}.webp`);
+      excluded.add(`/uploads/product-frames/v3-${renderedHash}.webp`);
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
