@@ -158,6 +158,7 @@ test('streamFullStoreBackup streams valid EOCD ZIP, skips catalog-cache and temp
   fs.writeFileSync(path.join(uploads, 'product-frames', 'v3-sample.webp'), 'fixture-webp');
   fs.writeFileSync(path.join(uploads, 'catalog-cache', 'cached.jpg'), 'disposable-cache');
   fs.writeFileSync(path.join(uploads, 'product-frames', '.in-progress.tmp'), 'temp-file');
+  fs.writeFileSync(path.join(uploads, 'import-leftover.xlsx'), 'leftover-spreadsheet');
 
   const chunks = [];
   const stream = new PassThrough();
@@ -180,6 +181,7 @@ test('streamFullStoreBackup streams valid EOCD ZIP, skips catalog-cache and temp
   assert.ok(names.includes('uploads/product-frames/v3-sample.webp'));
   assert.ok(!names.some(name => name.includes('catalog-cache')));
   assert.ok(!names.some(name => name.endsWith('.tmp')));
+  assert.ok(!names.some(name => name.endsWith('.xlsx')));
   assert.equal(JSON.parse(zip.readAsText('manifest.json')).uploadedFilesCount, 2);
 
   const restoreDir = temporaryUploads(t);

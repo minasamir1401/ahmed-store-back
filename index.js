@@ -3955,6 +3955,8 @@ async function authenticateBackupDownload(req, res, next) {
 }
 
 app.get('/api/admin/backup', authenticateBackupDownload, async (req, res) => {
+  req.setTimeout(0);
+  res.setTimeout(0);
   const controller = new AbortController();
   const handleClose = () => {
     if (!res.writableEnded) controller.abort();

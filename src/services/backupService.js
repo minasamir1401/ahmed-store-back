@@ -11,6 +11,7 @@ const {
 } = require('../utils/streamingZip');
 
 const SKIP_BACKUP_DIRS = new Set(['catalog-cache']);
+const SKIP_BACKUP_EXTENSIONS = new Set(['.xlsx', '.xls', '.xlsm', '.csv', '.zip']);
 
 async function listBackupUploadFiles(uploadsDir, relativePrefix = '') {
   const currentDir = relativePrefix ? path.join(uploadsDir, relativePrefix) : uploadsDir;
@@ -22,7 +23,7 @@ async function listBackupUploadFiles(uploadsDir, relativePrefix = '') {
       if (SKIP_BACKUP_DIRS.has(entry.name)) continue;
       const nextPrefix = relativePrefix ? `${relativePrefix}/${entry.name}` : entry.name;
       files.push(...await listBackupUploadFiles(uploadsDir, nextPrefix));
-    } else if (entry.isFile() && !entry.name.endsWith('.tmp')) {
+    } else if (entry.isFile() && !entry.name.endsWith('.tmp') && !SKIP_BACKUP_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
       const relPath = relativePrefix ? `${relativePrefix}/${entry.name}` : entry.name;
       files.push({ relPath, fullPath: path.join(currentDir, entry.name) });
     }
