@@ -5,7 +5,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const AdmZip = require('adm-zip');
 const { Prisma } = require('@prisma/client');
-const { generateFullStoreBackup, restoreFullStoreBackup } = require('../src/services/backupService');
+const { generateFullStoreBackup, streamFullStoreBackup, restoreFullStoreBackup } = require('../src/services/backupService');
 
 const models = Prisma.dmmf.datamodel.models;
 const delegate = name => name[0].toLowerCase() + name.slice(1);
@@ -127,4 +127,64 @@ test('incomplete and inconsistent ZIPs are rejected before restoring any databas
   inconsistent.addFile('manifest.json', Buffer.from(JSON.stringify({ tables: { product: 50 } })));
   await assert.rejects(restoreFullStoreBackup(target.prisma, inconsistent.toBuffer(), uploads), /record count mismatch/);
   assert.equal(target.transactions.length, 0);
+});
+
+function assertValidEocd(buffer) {
+  assert.ok(buffer.length >= 22);
+  assert.equal(buffer.readUInt32LE(0), 0x04034b50);
+  const tailStart = Math.max(0, buffer.length - 65_557);
+  const tail = buffer.subarray(tailStart);
+  let valid = false;
+  for (let offset = tail.length - 22; offset >= 0; offset--) {
+    if (tail.readUInt32LE(offset) !== 0x06054b50) continue;
+    if (offset + 22 + tail.readUInt16LE(offset + 20) !== tail.length) continue;
+    const directorySize = tail.readUInt32LE(offset + 12);
+    const directoryOffset = tail.readUInt32LE(offset + 16);
+    if (directorySize && directoryOffset + directorySize === tailStart + offset) {
+      valid = true;
+      break;
+    }
+  }
+  assert.equal(valid, true, 'Expected valid ZIP EOCD matching frontend backup validator');
+}
+
+test('streamFullStoreBackup streams valid EOCD ZIP, skips catalog-cache and temp files, and round-trips restore', async t => {
+  const { PassThrough } = require('node:stream');
+  const rows = fixtures();
+  const uploads = temporaryUploads(t);
+  fs.mkdirSync(path.join(uploads, 'product-frames'), { recursive: true });
+  fs.mkdirSync(path.join(uploads, 'catalog-cache'), { recursive: true });
+  fs.writeFileSync(path.join(uploads, 'front.jpg'), 'fixture-front');
+  fs.writeFileSync(path.join(uploads, 'product-frames', 'v3-sample.webp'), 'fixture-webp');
+  fs.writeFileSync(path.join(uploads, 'catalog-cache', 'cached.jpg'), 'disposable-cache');
+  fs.writeFileSync(path.join(uploads, 'product-frames', '.in-progress.tmp'), 'temp-file');
+
+  const chunks = [];
+  const stream = new PassThrough();
+  stream.on('data', chunk => chunks.push(chunk));
+  let readyCalled = false;
+  await streamFullStoreBackup(database(rows).prisma, uploads, stream, {
+    includeMedia: true,
+    onReady: () => { readyCalled = true; },
+  });
+  stream.end();
+  await new Promise(resolve => stream.on('end', resolve));
+
+  assert.equal(readyCalled, true);
+  const buffer = Buffer.concat(chunks);
+  assertValidEocd(buffer);
+
+  const zip = new AdmZip(buffer);
+  const names = zip.getEntries().map(entry => entry.entryName);
+  assert.ok(names.includes('uploads/front.jpg'));
+  assert.ok(names.includes('uploads/product-frames/v3-sample.webp'));
+  assert.ok(!names.some(name => name.includes('catalog-cache')));
+  assert.ok(!names.some(name => name.endsWith('.tmp')));
+  assert.equal(JSON.parse(zip.readAsText('manifest.json')).uploadedFilesCount, 2);
+
+  const restoreDir = temporaryUploads(t);
+  const target = database(fixtures());
+  const result = await restoreFullStoreBackup(target.prisma, buffer, restoreDir);
+  assert.equal(result.imagesExtracted, 2);
+  assert.equal(fs.readFileSync(path.join(restoreDir, 'product-frames', 'v3-sample.webp'), 'utf8'), 'fixture-webp');
 });

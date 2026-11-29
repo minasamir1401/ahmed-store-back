@@ -3884,7 +3884,7 @@ app.post('/api/orders/:id/ship', adminAuthenticate, async (req, res) => {
 });
 
 // ── Backup & Restore Endpoints ────────────────────────────────
-const { generateFullStoreBackup, restoreFullStoreBackup } = require('./src/services/backupService');
+const { generateFullStoreBackup, streamFullStoreBackup, restoreFullStoreBackup } = require('./src/services/backupService');
 const { generateProductImageAudit, REPORT_TYPE } = require('./src/services/productImageAuditService');
 
 let productImageAudit;
@@ -3913,20 +3913,38 @@ app.get('/api/admin/settings/product-image-audit', adminAuthenticate, async (_re
 });
 
 app.get('/api/admin/backup', adminAuthenticate, async (req, res) => {
+  const controller = new AbortController();
+  const handleClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', handleClose);
+
   try {
     const uploadsDir = path.join(__dirname, 'uploads');
     const type = req.query.type || 'full';
     const includeMedia = type !== 'data' && req.query.media !== 'false';
-    const zipBuffer = await generateFullStoreBackup(prisma, uploadsDir, { includeMedia });
     const dateStr = new Date().toISOString().slice(0, 10);
     const filenamePrefix = includeMedia ? 'the-vitahub-full-backup' : 'the-vitahub-data-backup';
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${filenamePrefix}-${dateStr}.zip"`);
-    res.setHeader('Content-Length', zipBuffer.length);
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    res.send(zipBuffer);
+
+    await streamFullStoreBackup(prisma, uploadsDir, res, {
+      includeMedia,
+      signal: controller.signal,
+      onReady: () => {
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', `attachment; filename="${filenamePrefix}-${dateStr}.zip"`);
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.setHeader('X-Accel-Buffering', 'no');
+      },
+    });
+    if (!res.writableEnded) res.end();
   } catch (error) {
+    if (res.headersSent) {
+      if (!res.destroyed) res.destroy(error);
+      return;
+    }
     sendSafeError(res, error, 'فشل في إنشاء النسخة الاحتياطية');
+  } finally {
+    res.off('close', handleClose);
   }
 });
 

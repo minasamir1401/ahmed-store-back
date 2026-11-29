@@ -2,6 +2,27 @@ const AdmZip = require('adm-zip');
 const fs = require('fs');
 const path = require('path');
 const { invalidateCatalogCache } = require('./catalogFeedService');
+const { createStreamingZip, collectStreamingZip } = require('../utils/streamingZip');
+
+const SKIP_BACKUP_DIRS = new Set(['catalog-cache']);
+
+async function listBackupUploadFiles(uploadsDir, relativePrefix = '') {
+  const currentDir = relativePrefix ? path.join(uploadsDir, relativePrefix) : uploadsDir;
+  const entries = await fs.promises.readdir(currentDir, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) {
+      if (SKIP_BACKUP_DIRS.has(entry.name)) continue;
+      const nextPrefix = relativePrefix ? `${relativePrefix}/${entry.name}` : entry.name;
+      files.push(...await listBackupUploadFiles(uploadsDir, nextPrefix));
+    } else if (entry.isFile() && !entry.name.endsWith('.tmp')) {
+      const relPath = relativePrefix ? `${relativePrefix}/${entry.name}` : entry.name;
+      files.push({ relPath, fullPath: path.join(currentDir, entry.name) });
+    }
+  }
+  return files;
+}
 
 function getExtensionFromMime(mimeType, url) {
   if (mimeType) {
@@ -57,13 +78,7 @@ async function downloadAndCacheImage(url, baseName, uploadsDir) {
   }
 }
 
-async function generateFullStoreBackup(prisma, uploadsDir, options = {}) {
-  const includeMedia = options.includeMedia !== false;
-
-  if (includeMedia && !fs.existsSync(uploadsDir)) {
-    fs.mkdirSync(uploadsDir, { recursive: true });
-  }
-
+async function readStoreSnapshot(prisma) {
   const knownTables = [
     'user',
     'category',
@@ -104,14 +119,29 @@ async function generateFullStoreBackup(prisma, uploadsDir, options = {}) {
   }, { isolationLevel: 'RepeatableRead', timeout: 120000, maxWait: 10000 });
 
   const recordCounts = Object.fromEntries(tables.map(table => [table, dbData[table].length]));
+  return { tables, dbData, recordCounts };
+}
 
-  const zip = new AdmZip();
+async function streamFullStoreBackup(prisma, uploadsDir, writable, options = {}) {
+  const includeMedia = options.includeMedia !== false;
 
-  zip.addFile('database.json', Buffer.from(JSON.stringify(dbData, null, 2), 'utf8'));
-  for (const table of tables) {
-    zip.addFile(`tables/${table}.json`, Buffer.from(JSON.stringify(dbData[table], null, 2), 'utf8'));
+  if (includeMedia && !fs.existsSync(uploadsDir)) {
+    fs.mkdirSync(uploadsDir, { recursive: true });
   }
-  zip.addFile('README.txt', Buffer.from([
+
+  const { tables, dbData, recordCounts } = await readStoreSnapshot(prisma);
+
+  if (typeof options.onReady === 'function') {
+    options.onReady();
+  }
+
+  const zip = createStreamingZip(writable, { signal: options.signal });
+
+  await zip.addBuffer('database.json', Buffer.from(JSON.stringify(dbData, null, 2), 'utf8'));
+  for (const table of tables) {
+    await zip.addBuffer(`tables/${table}.json`, Buffer.from(JSON.stringify(dbData[table], null, 2), 'utf8'));
+  }
+  await zip.addBuffer('README.txt', Buffer.from([
     'نسخة احتياطية لبيانات متجر The VitaHub',
     '',
     'database.json: جميع بيانات الجداول وجميع حقول المنتجات، وهو الملف المستخدم للاستعادة.',
@@ -125,12 +155,11 @@ async function generateFullStoreBackup(prisma, uploadsDir, options = {}) {
 
   let uploadFilesCount = 0;
   if (includeMedia && fs.existsSync(uploadsDir)) {
-    zip.addLocalFolder(uploadsDir, 'uploads');
-    const entries = zip.getEntries();
-    for (const entry of entries) {
-      if (entry.entryName.startsWith('uploads/')) {
-        entry.header.method = 0; // STORE mode: 0 compression overhead for existing images
-        if (!entry.isDirectory) uploadFilesCount++;
+    const uploadFiles = (await listBackupUploadFiles(uploadsDir))
+      .sort((a, b) => a.relPath.localeCompare(b.relPath));
+    for (const file of uploadFiles) {
+      if (await zip.addFile(`uploads/${file.relPath}`, file.fullPath)) {
+        uploadFilesCount++;
       }
     }
   }
@@ -150,9 +179,12 @@ async function generateFullStoreBackup(prisma, uploadsDir, options = {}) {
     totalRecords: Object.values(recordCounts).reduce((acc, c) => acc + c, 0),
     uploadedFilesCount: uploadFilesCount
   };
-  zip.addFile('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
+  await zip.addBuffer('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
+  await zip.finalize();
+}
 
-  return zip.toBuffer();
+async function generateFullStoreBackup(prisma, uploadsDir, options = {}) {
+  return collectStreamingZip(writable => streamFullStoreBackup(prisma, uploadsDir, writable, options));
 }
 
 async function restoreFullStoreBackup(prisma, zipBuffer, uploadsDir, currentAdminUser) {
@@ -606,5 +638,6 @@ async function restoreFullStoreBackup(prisma, zipBuffer, uploadsDir, currentAdmi
 
 module.exports = {
   generateFullStoreBackup,
+  streamFullStoreBackup,
   restoreFullStoreBackup
 };
