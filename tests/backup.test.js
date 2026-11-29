@@ -190,3 +190,63 @@ test('streamFullStoreBackup streams valid EOCD ZIP, skips catalog-cache and temp
   assert.equal(result.imagesExtracted, 2);
   assert.equal(fs.readFileSync(path.join(restoreDir, 'product-frames', 'v3-sample.webp'), 'utf8'), 'fixture-webp');
 });
+
+test('backupJobService builds full ZIP on disk and serves HTTP 206 Range requests with reusable ticket', async t => {
+  const { once } = require('node:events');
+  const express = require('express');
+  const { createBackupJobService } = require('../src/services/backupJobService');
+
+  const rows = fixtures();
+  const uploads = temporaryUploads(t);
+  const backupDir = temporaryUploads(t);
+  fs.mkdirSync(path.join(uploads, 'product-frames'), { recursive: true });
+  fs.mkdirSync(path.join(uploads, 'catalog-cache'), { recursive: true });
+  const bigImage = Buffer.alloc(64 * 1024, 0x5a);
+  fs.writeFileSync(path.join(uploads, 'product-frames', 'v3-big.webp'), bigImage);
+  fs.writeFileSync(path.join(uploads, 'catalog-cache', 'skip.jpg'), 'cache');
+  fs.writeFileSync(path.join(uploads, 'import-old.xlsx'), 'spreadsheet');
+
+  const jobs = createBackupJobService(database(rows).prisma, uploads, { backupDir });
+  const initial = await jobs.startBackupJob({ type: 'full', userId: 'admin-1' });
+  assert.equal(initial.status, 'building');
+
+  let current = initial;
+  for (let i = 0; i < 60; i++) {
+    current = jobs.getBackupJob(initial.id);
+    if (current.status !== 'building') break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(current.status, 'ready');
+  assert.equal(current.totalFiles, 1);
+  assert.ok(current.totalBytes > bigImage.length);
+  assert.ok(current.ticket);
+
+  const app = express();
+  app.get('/download/:id', async (req, res) => {
+    const resolved = await jobs.resolveDownloadJob(req.params.id, req.query.ticket);
+    if (resolved.error) return res.status(resolved.status).json({ error: resolved.error });
+    res.setHeader('Content-Type', 'application/zip');
+    res.sendFile(resolved.job.filePath, { acceptRanges: true, lastModified: true, etag: true });
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/download/${current.id}?ticket=${current.ticket}`;
+    const rangeRes = await fetch(url, { headers: { Range: 'bytes=0-1023' } });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
+    assert.equal((await rangeRes.arrayBuffer()).byteLength, 1024);
+
+    // Reusable ticket allows full resume download after Range probe.
+    const fullRes = await fetch(url);
+    assert.equal(fullRes.status, 200);
+    const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+    assert.equal(fullBuf.length, current.totalBytes);
+    assertValidEocd(fullBuf);
+    const zip = new AdmZip(fullBuf);
+    assert.deepEqual(zip.readFile('uploads/product-frames/v3-big.webp'), bigImage);
+    assert.ok(!zip.getEntries().some(e => e.entryName.endsWith('.xlsx') || e.entryName.includes('catalog-cache')));
+  } finally {
+    await new Promise(resolve => { server.closeAllConnections?.(); server.close(resolve); });
+  }
+});

@@ -195,14 +195,30 @@ async function streamFullStoreBackup(prisma, uploadsDir, writable, options = {})
 
   const contentLength = computeTotalSize(preparedEntries);
   if (typeof options.onReady === 'function') {
-    options.onReady({ contentLength });
+    options.onReady({ contentLength, totalFiles: uploadFilesCount });
   }
 
-  const zip = createStreamingZip(writable, { signal: options.signal });
+  let bytesWritten = 0;
+  let filesProcessed = 0;
+  const zip = createStreamingZip(writable, {
+    signal: options.signal,
+    onProgress: totalBytes => {
+      bytesWritten = totalBytes;
+    },
+  });
   for (const entry of preparedEntries) {
     await zip.writePreparedEntry(entry);
+    if (entry.kind === 'file') {
+      filesProcessed++;
+      if (typeof options.onProgress === 'function') {
+        options.onProgress({ filesProcessed, bytesWritten });
+      }
+    }
   }
   await zip.finalize();
+  if (typeof options.onProgress === 'function') {
+    options.onProgress({ filesProcessed, bytesWritten: contentLength });
+  }
 }
 
 async function generateFullStoreBackup(prisma, uploadsDir, options = {}) {

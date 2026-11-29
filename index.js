@@ -3885,7 +3885,35 @@ app.post('/api/orders/:id/ship', adminAuthenticate, async (req, res) => {
 
 // ── Backup & Restore Endpoints ────────────────────────────────
 const { generateFullStoreBackup, streamFullStoreBackup, restoreFullStoreBackup } = require('./src/services/backupService');
+const { createBackupJobService } = require('./src/services/backupJobService');
 const { generateProductImageAudit, REPORT_TYPE } = require('./src/services/productImageAuditService');
+
+const backupJobs = createBackupJobService(prisma, path.join(__dirname, 'uploads'));
+
+function resolveDirectBackupDownloadUrl(req, jobPath) {
+  const configured = (process.env.PUBLIC_API_URL || '').trim().replace(/\/+$/, '');
+  if (configured) return `${configured}${jobPath}`;
+  const reqHost = String(req.get('host') || '').toLowerCase();
+  if (reqHost.includes('api.the-vitahub.com')) {
+    return `https://${reqHost}${jobPath}`;
+  }
+  if (SITE_URL.includes('the-vitahub.com') && process.env.NODE_ENV === 'production') {
+    return `https://api.the-vitahub.com${jobPath}`;
+  }
+  return jobPath;
+}
+
+function serializeBackupJob(req, job) {
+  if (!job) return null;
+  const downloadPath = job.status === 'ready' && job.ticket
+    ? `/api/admin/backup/jobs/${encodeURIComponent(job.id)}/download?ticket=${encodeURIComponent(job.ticket)}`
+    : null;
+  const { ticket: _omitTicket, ...rest } = job;
+  return {
+    ...rest,
+    downloadUrl: downloadPath ? resolveDirectBackupDownloadUrl(req, downloadPath) : null,
+  };
+}
 
 let productImageAudit;
 app.get('/api/admin/settings/product-image-audit', adminAuthenticate, async (_req, res) => {
@@ -3947,12 +3975,56 @@ async function authenticateBackupDownload(req, res, next) {
     if (record.type !== requestedType) {
       return res.status(403).json({ error: 'تصريح التحميل لا يطابق نوع النسخة المطلوبة.' });
     }
-    backupDownloadTickets.delete(ticket);
     req.user = { id: record.userId, role: 'admin' };
     return next();
   }
   return adminAuthenticate(req, res, next);
 }
+
+app.post('/api/admin/backup/jobs', adminAuthenticate, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const type = req.body?.type === 'data' || req.query.type === 'data' ? 'data' : 'full';
+    const job = await backupJobs.startBackupJob({ type, userId: req.user.id });
+    res.status(job.status === 'ready' ? 200 : 202).json(serializeBackupJob(req, job));
+  } catch (error) {
+    sendSafeError(res, error, 'فشل في بدء تجهيز النسخة الاحتياطية');
+  }
+});
+
+app.get('/api/admin/backup/jobs/:id', adminAuthenticate, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const job = backupJobs.getBackupJob(req.params.id);
+  if (!job) return res.status(404).json({ error: 'مهمة النسخة الاحتياطية غير موجودة أو انتهت صلاحيتها.' });
+  res.json(serializeBackupJob(req, job));
+});
+
+app.get('/api/admin/backup/jobs/:id/download', async (req, res) => {
+  req.setTimeout(0);
+  res.setTimeout(0);
+  const ticket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+  if (!ticket) {
+    let authorized = false;
+    await adminAuthenticate(req, res, () => { authorized = true; });
+    if (!authorized) return;
+  }
+
+  const resolved = await backupJobs.resolveDownloadJob(req.params.id, ticket || null);
+  if (resolved.error) {
+    return res.status(resolved.status).json({ error: resolved.error });
+  }
+
+  const { job } = resolved;
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="${job.filename}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Accel-Buffering', 'no');
+  return res.sendFile(job.filePath, { acceptRanges: true, lastModified: true, etag: true }, err => {
+    if (err && !res.headersSent) {
+      sendSafeError(res, err, 'تعذر إرسال ملف النسخة الاحتياطية');
+    }
+  });
+});
 
 app.get('/api/admin/backup', authenticateBackupDownload, async (req, res) => {
   req.setTimeout(0);

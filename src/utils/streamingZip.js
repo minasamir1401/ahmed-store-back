@@ -178,7 +178,7 @@ function computeTotalSize(preparedEntries) {
   return total;
 }
 
-function createStreamingZip(writable, { signal } = {}) {
+function createStreamingZip(writable, { signal, onProgress } = {}) {
   const entries = [];
   let offset = 0;
 
@@ -187,9 +187,15 @@ function createStreamingZip(writable, { signal } = {}) {
       throw new Error('Backup stream aborted');
     }
     if (!writable.write(chunk)) {
-      await once(writable, 'drain');
+      await once(writable, 'drain', signal ? { signal } : undefined);
     }
     offset += chunk.length;
+    if (offset > 0xffffffff) {
+      throw new Error('Backup archive exceeds 4 GiB 32-bit ZIP limit');
+    }
+    if (typeof onProgress === 'function') {
+      onProgress(offset);
+    }
   }
 
   async function writePreparedEntry(prepared) {
