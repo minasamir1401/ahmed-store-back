@@ -5,8 +5,13 @@ const { PassThrough } = require('node:stream');
 
 const CHUNK_BYTES = 65536;
 const UTF8_FLAG = 0x0800;
+const UTF8_DATA_DESCRIPTOR_FLAG = 0x0808;
 const METHOD_STORE = 0;
 const METHOD_DEFLATE = 8;
+const LOCAL_HEADER_FIXED_BYTES = 30;
+const DATA_DESCRIPTOR_BYTES = 16;
+const CENTRAL_HEADER_FIXED_BYTES = 46;
+const EOCD_BYTES = 22;
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -20,13 +25,15 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-function crc32Update(crc, buf) {
-  let c = crc ^ 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
+const crc32Update = typeof zlib.crc32 === 'function'
+  ? (crc, buf) => zlib.crc32(buf, crc >>> 0) >>> 0
+  : (crc, buf) => {
+      let c = crc ^ 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+      }
+      return (c ^ 0xffffffff) >>> 0;
+    };
 
 function dosDateTime(date = new Date()) {
   const year = Math.max(1980, date.getUTCFullYear());
@@ -41,11 +48,11 @@ function dosDateTime(date = new Date()) {
   return { dosTime, dosDate };
 }
 
-function buildLocalHeader({ nameBuf, method, crc, compressedSize, uncompressedSize, dosTime, dosDate }) {
-  const header = Buffer.allocUnsafe(30);
+function buildLocalHeader({ nameBuf, flag, method, crc, compressedSize, uncompressedSize, dosTime, dosDate }) {
+  const header = Buffer.allocUnsafe(LOCAL_HEADER_FIXED_BYTES);
   header.writeUInt32LE(0x04034b50, 0);
   header.writeUInt16LE(20, 4);
-  header.writeUInt16LE(UTF8_FLAG, 6);
+  header.writeUInt16LE(flag, 6);
   header.writeUInt16LE(method, 8);
   header.writeUInt16LE(dosTime, 10);
   header.writeUInt16LE(dosDate, 12);
@@ -57,12 +64,21 @@ function buildLocalHeader({ nameBuf, method, crc, compressedSize, uncompressedSi
   return Buffer.concat([header, nameBuf]);
 }
 
+function buildDataDescriptor(crc, size) {
+  const dd = Buffer.allocUnsafe(DATA_DESCRIPTOR_BYTES);
+  dd.writeUInt32LE(0x08074b50, 0);
+  dd.writeUInt32LE(crc >>> 0, 4);
+  dd.writeUInt32LE(size >>> 0, 8);
+  dd.writeUInt32LE(size >>> 0, 12);
+  return dd;
+}
+
 function buildCentralHeader(entry) {
-  const header = Buffer.allocUnsafe(46);
+  const header = Buffer.allocUnsafe(CENTRAL_HEADER_FIXED_BYTES);
   header.writeUInt32LE(0x02014b50, 0);
   header.writeUInt16LE(20, 4);
   header.writeUInt16LE(20, 6);
-  header.writeUInt16LE(UTF8_FLAG, 8);
+  header.writeUInt16LE(entry.flag, 8);
   header.writeUInt16LE(entry.method, 10);
   header.writeUInt16LE(entry.dosTime, 12);
   header.writeUInt16LE(entry.dosDate, 14);
@@ -80,7 +96,7 @@ function buildCentralHeader(entry) {
 }
 
 function buildEocd({ count, centralSize, centralOffset }) {
-  const eocd = Buffer.allocUnsafe(22);
+  const eocd = Buffer.allocUnsafe(EOCD_BYTES);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(0, 4);
   eocd.writeUInt16LE(0, 6);
@@ -92,17 +108,74 @@ function buildEocd({ count, centralSize, centralOffset }) {
   return eocd;
 }
 
-async function computeFileCrc(filePath, signal) {
-  let crc = 0;
-  const stream = fs.createReadStream(filePath, { highWaterMark: CHUNK_BYTES });
-  for await (const chunk of stream) {
-    if (signal?.aborted) {
-      stream.destroy();
-      throw new Error('Backup stream aborted');
+function prepareBufferEntry(entryName, buffer, { compress = true, mtime = new Date() } = {}) {
+  const raw = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  const nameBuf = Buffer.from(entryName, 'utf8');
+  const crc = crc32Update(0, raw);
+  const { dosTime, dosDate } = dosDateTime(mtime);
+
+  let method = METHOD_STORE;
+  let payload = raw;
+  if (compress && raw.length > 64) {
+    const deflated = zlib.deflateRawSync(raw, { level: 1 });
+    if (deflated.length < raw.length) {
+      method = METHOD_DEFLATE;
+      payload = deflated;
     }
-    crc = crc32Update(crc, chunk);
   }
-  return crc >>> 0;
+
+  return {
+    kind: 'buffer',
+    nameBuf,
+    flag: UTF8_FLAG,
+    method,
+    crc,
+    payload,
+    compressedSize: payload.length,
+    uncompressedSize: raw.length,
+    dosTime,
+    dosDate,
+    descriptorSize: 0,
+  };
+}
+
+async function prepareFileEntry(entryName, filePath) {
+  const stat = await fs.promises.stat(filePath);
+  if (!stat.isFile()) return null;
+  const nameBuf = Buffer.from(entryName, 'utf8');
+  const { dosTime, dosDate } = dosDateTime(stat.mtime);
+  const hasPayload = stat.size > 0;
+  return {
+    kind: 'file',
+    filePath,
+    nameBuf,
+    flag: hasPayload ? UTF8_DATA_DESCRIPTOR_FLAG : UTF8_FLAG,
+    method: METHOD_STORE,
+    compressedSize: stat.size,
+    uncompressedSize: stat.size,
+    dosTime,
+    dosDate,
+    descriptorSize: hasPayload ? DATA_DESCRIPTOR_BYTES : 0,
+  };
+}
+
+function entryTotalSize(prepared) {
+  return (
+    LOCAL_HEADER_FIXED_BYTES +
+    prepared.nameBuf.length +
+    prepared.compressedSize +
+    prepared.descriptorSize +
+    CENTRAL_HEADER_FIXED_BYTES +
+    prepared.nameBuf.length
+  );
+}
+
+function computeTotalSize(preparedEntries) {
+  let total = EOCD_BYTES;
+  for (const entry of preparedEntries) {
+    total += entryTotalSize(entry);
+  }
+  return total;
 }
 
 function createStreamingZip(writable, { signal } = {}) {
@@ -119,90 +192,79 @@ function createStreamingZip(writable, { signal } = {}) {
     offset += chunk.length;
   }
 
-  async function addBuffer(entryName, buffer, { compress = true, mtime = new Date() } = {}) {
-    const raw = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
-    const nameBuf = Buffer.from(entryName, 'utf8');
-    const crc = crc32Update(0, raw);
-    const { dosTime, dosDate } = dosDateTime(mtime);
+  async function writePreparedEntry(prepared) {
+    const entryOffset = offset;
 
-    let method = METHOD_STORE;
-    let payload = raw;
-    if (compress && raw.length > 64) {
-      const deflated = zlib.deflateRawSync(raw);
-      if (deflated.length < raw.length) {
-        method = METHOD_DEFLATE;
-        payload = deflated;
+    if (prepared.kind === 'buffer') {
+      const localHeader = buildLocalHeader({
+        nameBuf: prepared.nameBuf,
+        flag: prepared.flag,
+        method: prepared.method,
+        crc: prepared.crc,
+        compressedSize: prepared.compressedSize,
+        uncompressedSize: prepared.uncompressedSize,
+        dosTime: prepared.dosTime,
+        dosDate: prepared.dosDate,
+      });
+      await writeChunk(localHeader);
+      if (prepared.payload.length > 0) {
+        await writeChunk(prepared.payload);
       }
+      entries.push({ ...prepared, offset: entryOffset });
+      return;
     }
 
-    const entryOffset = offset;
+    const size = prepared.uncompressedSize;
     const localHeader = buildLocalHeader({
-      nameBuf,
-      method,
-      crc,
-      compressedSize: payload.length,
-      uncompressedSize: raw.length,
-      dosTime,
-      dosDate,
-    });
-    await writeChunk(localHeader);
-    if (payload.length > 0) {
-      await writeChunk(payload);
-    }
-
-    entries.push({
-      nameBuf,
-      method,
-      crc,
-      compressedSize: payload.length,
-      uncompressedSize: raw.length,
-      dosTime,
-      dosDate,
-      offset: entryOffset,
-    });
-  }
-
-  async function addFile(entryName, filePath) {
-    const stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) return false;
-
-    const crc = await computeFileCrc(filePath, signal);
-    const nameBuf = Buffer.from(entryName, 'utf8');
-    const { dosTime, dosDate } = dosDateTime(stat.mtime);
-    const entryOffset = offset;
-
-    const localHeader = buildLocalHeader({
-      nameBuf,
+      nameBuf: prepared.nameBuf,
+      flag: prepared.flag,
       method: METHOD_STORE,
-      crc,
-      compressedSize: stat.size,
-      uncompressedSize: stat.size,
-      dosTime,
-      dosDate,
+      crc: 0,
+      compressedSize: 0,
+      uncompressedSize: 0,
+      dosTime: prepared.dosTime,
+      dosDate: prepared.dosDate,
     });
     await writeChunk(localHeader);
 
-    if (stat.size > 0) {
-      const stream = fs.createReadStream(filePath, { highWaterMark: CHUNK_BYTES });
+    let crc = 0;
+    if (size > 0) {
+      let bytesRead = 0;
+      const stream = fs.createReadStream(prepared.filePath, {
+        highWaterMark: CHUNK_BYTES,
+        start: 0,
+        end: size - 1,
+      });
       for await (const chunk of stream) {
         if (signal?.aborted || writable.destroyed) {
           stream.destroy();
           throw new Error('Backup stream aborted');
         }
+        crc = crc32Update(crc, chunk);
+        bytesRead += chunk.length;
         await writeChunk(chunk);
       }
+      if (bytesRead !== size) {
+        throw new Error(`Backup file size mismatch for ${prepared.filePath}`);
+      }
+      await writeChunk(buildDataDescriptor(crc, size));
     }
 
     entries.push({
-      nameBuf,
-      method: METHOD_STORE,
+      ...prepared,
       crc,
-      compressedSize: stat.size,
-      uncompressedSize: stat.size,
-      dosTime,
-      dosDate,
       offset: entryOffset,
     });
+  }
+
+  async function addBuffer(entryName, buffer, options) {
+    await writePreparedEntry(prepareBufferEntry(entryName, buffer, options));
+  }
+
+  async function addFile(entryName, filePath) {
+    const prepared = await prepareFileEntry(entryName, filePath);
+    if (!prepared) return false;
+    await writePreparedEntry(prepared);
     return true;
   }
 
@@ -215,7 +277,7 @@ function createStreamingZip(writable, { signal } = {}) {
     await writeChunk(buildEocd({ count: entries.length, centralSize, centralOffset }));
   }
 
-  return { addBuffer, addFile, finalize };
+  return { addBuffer, addFile, writePreparedEntry, finalize };
 }
 
 async function collectStreamingZip(buildFn) {
@@ -237,4 +299,10 @@ async function collectStreamingZip(buildFn) {
   }
 }
 
-module.exports = { createStreamingZip, collectStreamingZip };
+module.exports = {
+  createStreamingZip,
+  collectStreamingZip,
+  prepareBufferEntry,
+  prepareFileEntry,
+  computeTotalSize,
+};

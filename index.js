@@ -3912,7 +3912,49 @@ app.get('/api/admin/settings/product-image-audit', adminAuthenticate, async (_re
   }
 });
 
-app.get('/api/admin/backup', adminAuthenticate, async (req, res) => {
+const BACKUP_TICKET_TTL_MS = 90 * 1000;
+const backupDownloadTickets = new Map();
+
+function pruneBackupTickets(now = Date.now()) {
+  for (const [token, entry] of backupDownloadTickets.entries()) {
+    if (entry.expiresAt <= now) backupDownloadTickets.delete(token);
+  }
+}
+
+app.post('/api/admin/backup/ticket', adminAuthenticate, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawType = req.body?.type || req.query.type;
+  const type = rawType === 'data' ? 'data' : 'full';
+  pruneBackupTickets();
+  const ticket = crypto.randomBytes(32).toString('hex');
+  backupDownloadTickets.set(ticket, {
+    userId: req.user.id,
+    type,
+    expiresAt: Date.now() + BACKUP_TICKET_TTL_MS,
+  });
+  res.json({ ticket, expiresIn: 90 });
+});
+
+async function authenticateBackupDownload(req, res, next) {
+  const ticket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+  if (ticket) {
+    pruneBackupTickets();
+    const record = backupDownloadTickets.get(ticket);
+    if (!record) {
+      return res.status(401).json({ error: 'تصريح التحميل منتهي أو غير صالح. أعد المحاولة.' });
+    }
+    const requestedType = req.query.type === 'data' ? 'data' : 'full';
+    if (record.type !== requestedType) {
+      return res.status(403).json({ error: 'تصريح التحميل لا يطابق نوع النسخة المطلوبة.' });
+    }
+    backupDownloadTickets.delete(ticket);
+    req.user = { id: record.userId, role: 'admin' };
+    return next();
+  }
+  return adminAuthenticate(req, res, next);
+}
+
+app.get('/api/admin/backup', authenticateBackupDownload, async (req, res) => {
   const controller = new AbortController();
   const handleClose = () => {
     if (!res.writableEnded) controller.abort();
@@ -3929,9 +3971,10 @@ app.get('/api/admin/backup', adminAuthenticate, async (req, res) => {
     await streamFullStoreBackup(prisma, uploadsDir, res, {
       includeMedia,
       signal: controller.signal,
-      onReady: () => {
+      onReady: ({ contentLength }) => {
         res.setHeader('Content-Type', 'application/zip');
         res.setHeader('Content-Disposition', `attachment; filename="${filenamePrefix}-${dateStr}.zip"`);
+        res.setHeader('Content-Length', String(contentLength));
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         res.setHeader('X-Accel-Buffering', 'no');
       },

@@ -162,16 +162,16 @@ test('streamFullStoreBackup streams valid EOCD ZIP, skips catalog-cache and temp
   const chunks = [];
   const stream = new PassThrough();
   stream.on('data', chunk => chunks.push(chunk));
-  let readyCalled = false;
+  let announcedLength = 0;
   await streamFullStoreBackup(database(rows).prisma, uploads, stream, {
     includeMedia: true,
-    onReady: () => { readyCalled = true; },
+    onReady: ({ contentLength }) => { announcedLength = contentLength; },
   });
   stream.end();
   await new Promise(resolve => stream.on('end', resolve));
 
-  assert.equal(readyCalled, true);
   const buffer = Buffer.concat(chunks);
+  assert.equal(announcedLength, buffer.length, 'Content-Length must match exact streamed byte count');
   assertValidEocd(buffer);
 
   const zip = new AdmZip(buffer);

@@ -2,7 +2,13 @@ const AdmZip = require('adm-zip');
 const fs = require('fs');
 const path = require('path');
 const { invalidateCatalogCache } = require('./catalogFeedService');
-const { createStreamingZip, collectStreamingZip } = require('../utils/streamingZip');
+const {
+  createStreamingZip,
+  collectStreamingZip,
+  prepareBufferEntry,
+  prepareFileEntry,
+  computeTotalSize,
+} = require('../utils/streamingZip');
 
 const SKIP_BACKUP_DIRS = new Set(['catalog-cache']);
 
@@ -131,34 +137,37 @@ async function streamFullStoreBackup(prisma, uploadsDir, writable, options = {})
 
   const { tables, dbData, recordCounts } = await readStoreSnapshot(prisma);
 
-  if (typeof options.onReady === 'function') {
-    options.onReady();
-  }
-
-  const zip = createStreamingZip(writable, { signal: options.signal });
-
-  await zip.addBuffer('database.json', Buffer.from(JSON.stringify(dbData, null, 2), 'utf8'));
+  const preparedEntries = [];
+  preparedEntries.push(
+    prepareBufferEntry('database.json', Buffer.from(JSON.stringify(dbData, null, 2), 'utf8'))
+  );
   for (const table of tables) {
-    await zip.addBuffer(`tables/${table}.json`, Buffer.from(JSON.stringify(dbData[table], null, 2), 'utf8'));
+    preparedEntries.push(
+      prepareBufferEntry(`tables/${table}.json`, Buffer.from(JSON.stringify(dbData[table], null, 2), 'utf8'))
+    );
   }
-  await zip.addBuffer('README.txt', Buffer.from([
-    'نسخة احتياطية لبيانات متجر The VitaHub',
-    '',
-    'database.json: جميع بيانات الجداول وجميع حقول المنتجات، وهو الملف المستخدم للاستعادة.',
-    'tables/product.json: تفاصيل المنتجات كاملة، بما فيها الوصف والسعر والصور والترجمات وحقول SEO والمكونات والاستخدام.',
-    'tables/: ملف منفصل لكل جدول لقراءة بيانات الطلبات والأقسام والبراندات والمقالات والإعدادات والسجلات.',
-    'manifest.json: فهرس بأعداد السجلات فقط؛ بيانات السجلات موجودة في database.json ومجلد tables.',
-    includeMedia ? 'uploads/: ملفات الصور والمرفقات المرفوعة على السيرفر.' : 'نسخة البيانات تحفظ روابط الصور؛ ملفات الصور نفسها متاحة في نوع النسخة الكاملة.',
-    '',
-    'للاستعادة ارفع ملف ZIP الأصلي بالكامل من لوحة التحكم.',
-  ].join('\r\n'), 'utf8'));
+  preparedEntries.push(
+    prepareBufferEntry('README.txt', Buffer.from([
+      'نسخة احتياطية لبيانات متجر The VitaHub',
+      '',
+      'database.json: جميع بيانات الجداول وجميع حقول المنتجات، وهو الملف المستخدم للاستعادة.',
+      'tables/product.json: تفاصيل المنتجات كاملة، بما فيها الوصف والسعر والصور والترجمات وحقول SEO والمكونات والاستخدام.',
+      'tables/: ملف منفصل لكل جدول لقراءة بيانات الطلبات والأقسام والبراندات والمقالات والإعدادات والسجلات.',
+      'manifest.json: فهرس بأعداد السجلات فقط؛ بيانات السجلات موجودة في database.json ومجلد tables.',
+      includeMedia ? 'uploads/: ملفات الصور والمرفقات المرفوعة على السيرفر.' : 'نسخة البيانات تحفظ روابط الصور؛ ملفات الصور نفسها متاحة في نوع النسخة الكاملة.',
+      '',
+      'للاستعادة ارفع ملف ZIP الأصلي بالكامل من لوحة التحكم.',
+    ].join('\r\n'), 'utf8'))
+  );
 
   let uploadFilesCount = 0;
   if (includeMedia && fs.existsSync(uploadsDir)) {
     const uploadFiles = (await listBackupUploadFiles(uploadsDir))
       .sort((a, b) => a.relPath.localeCompare(b.relPath));
     for (const file of uploadFiles) {
-      if (await zip.addFile(`uploads/${file.relPath}`, file.fullPath)) {
+      const prepared = await prepareFileEntry(`uploads/${file.relPath}`, file.fullPath);
+      if (prepared) {
+        preparedEntries.push(prepared);
         uploadFilesCount++;
       }
     }
@@ -179,7 +188,19 @@ async function streamFullStoreBackup(prisma, uploadsDir, writable, options = {})
     totalRecords: Object.values(recordCounts).reduce((acc, c) => acc + c, 0),
     uploadedFilesCount: uploadFilesCount
   };
-  await zip.addBuffer('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
+  preparedEntries.push(
+    prepareBufferEntry('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'))
+  );
+
+  const contentLength = computeTotalSize(preparedEntries);
+  if (typeof options.onReady === 'function') {
+    options.onReady({ contentLength });
+  }
+
+  const zip = createStreamingZip(writable, { signal: options.signal });
+  for (const entry of preparedEntries) {
+    await zip.writePreparedEntry(entry);
+  }
   await zip.finalize();
 }
 
