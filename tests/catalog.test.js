@@ -132,3 +132,25 @@ test('feed image revisions change when a saved product is updated without changi
   assert.ok(xml.includes(`/api/catalog/image/versioned/gallery/0.jpg?format=square-v1&amp;v=${revision}</g:additional_image_link>`));
   invalidateCatalogCache();
 });
+
+test('feed deduplicates gallery entries matching main or earlier gallery images without shifting indices', async () => {
+  invalidateCatalogCache();
+  const product = {
+    id: 'dedup_prod',
+    title: 'Dedup test',
+    price: 300,
+    image: '/uploads/front.webp',
+    images: JSON.stringify(['/uploads/front.webp', '/uploads/back.webp', '/uploads/back.webp']),
+    updatedAt: new Date('2026-12-06'),
+  };
+  const xml = await generateFacebookXmlFeed({ product: { findMany: async () => [product] } });
+  const csv = await generateFacebookCsvFeed({ product: { findMany: async () => [product] } });
+  const revision = product.updatedAt.getTime();
+  assert.ok(xml.includes(`/api/catalog/image/dedup_prod.jpg?format=square-v1&amp;v=${revision}</g:image_link>`));
+  assert.ok(!xml.includes(`/api/catalog/image/dedup_prod/gallery/0.jpg`));
+  assert.ok(xml.includes(`/api/catalog/image/dedup_prod/gallery/1.jpg?format=square-v1&amp;v=${revision}</g:additional_image_link>`));
+  assert.ok(!xml.includes(`/api/catalog/image/dedup_prod/gallery/2.jpg`));
+  assert.ok(!csv.includes(`/gallery/0.jpg`));
+  assert.ok(csv.includes(`/gallery/1.jpg`));
+  invalidateCatalogCache();
+});

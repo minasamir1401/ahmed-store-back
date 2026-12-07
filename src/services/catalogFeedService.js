@@ -66,9 +66,17 @@ async function getFeedProducts(prisma) {
   });
 }
 
-function parseGalleryImages(raw, productId, siteUrl) {
-  return parseProductImages(raw).slice(0, 10)
-    .map((_, idx) => `${siteUrl}/api/catalog/image/${productId}/gallery/${idx}.jpg`);
+function parseGalleryImages(raw, productId, siteUrl, mainImage) {
+  const seen = new Set(mainImage ? [String(mainImage).trim()] : []);
+  return parseProductImages(raw)
+    .slice(0, 10)
+    .map((source, idx) => {
+      const clean = source.trim();
+      if (!clean || seen.has(clean)) return null;
+      seen.add(clean);
+      return `${siteUrl}/api/catalog/image/${productId}/gallery/${idx}.jpg`;
+    })
+    .filter(Boolean);
 }
 
 function buildProductFeedItem(product, siteUrl) {
@@ -80,7 +88,7 @@ function buildProductFeedItem(product, siteUrl) {
   const updatedAt = new Date(product.updatedAt).getTime();
   const withVersion = url => `${url}?format=${CATALOG_IMAGE_FORMAT}${Number.isFinite(updatedAt) ? `&v=${updatedAt}` : ''}`;
   const imageLink = withVersion(`${siteUrl}/api/catalog/image/${product.id}.jpg`);
-  const additionalImages = parseGalleryImages(product.images, product.id, siteUrl).map(withVersion);
+  const additionalImages = parseGalleryImages(product.images, product.id, siteUrl, product.image).map(withVersion);
 
   const rawTitle = cleanText(product.title, 150);
   const title = rawTitle.includes('The VitaHub') ? rawTitle : `${rawTitle} | The VitaHub`;
