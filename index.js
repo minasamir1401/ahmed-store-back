@@ -27,6 +27,7 @@ const { parseProductImages } = require('./src/utils/productImages');
 const { FRAME_JOB_KEY, FRAME_REVIEW_KEY, FrameSourceError, createProductFrameService, frameUploadedProductImage } = require('./src/services/productFrameService');
 const { createImageWebpOptimizationService } = require('./src/services/imageWebpOptimizationService');
 const { retiredUploadHandler } = require('./src/utils/productFrameFiles');
+const { createMetaCapiDispatcher, parseMetaCookies } = require('./src/services/metaCapiService');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -48,6 +49,7 @@ const prisma = new PrismaClient();
 const productFrames = createProductFrameService(prisma);
 const imageWebpOptimizer = createImageWebpOptimizationService(prisma);
 const getProductArtwork = createProductArtworkGuard(prisma);
+const metaCapi = createMetaCapiDispatcher();
 
 async function hasProductBanner(image, images) {
   const { excludes } = await getProductArtwork();
@@ -2254,7 +2256,7 @@ app.post('/api/admin/settings/image-webp', adminAuthenticate, async (req, res) =
 });
 
 // ── Pixel & Analytics Endpoints ──────────────────
-app.post('/api/pixel-events', pixelLimiter, async (req, res) => {
+app.post(['/api/pixel-events', '/api/analytics-events'], pixelLimiter, optionalAuthenticate, async (req, res) => {
   try {
     const { eventName, url, metadata, eventId, fbp, fbc } = req.body || {};
     if (!eventName) {
@@ -2263,6 +2265,9 @@ app.post('/api/pixel-events', pixelLimiter, async (req, res) => {
 
     const clientIp = (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || '').toString().split(',')[0].trim();
     const userAgent = req.headers['user-agent'] || null;
+    const cookieMeta = parseMetaCookies(req.headers.cookie);
+    const resolvedFbp = (typeof fbp === 'string' && fbp.trim()) || cookieMeta.fbp || null;
+    const resolvedFbc = (typeof fbc === 'string' && fbc.trim()) || cookieMeta.fbc || null;
 
     let metaString = null;
     if (metadata) {
@@ -2275,14 +2280,31 @@ app.post('/api/pixel-events', pixelLimiter, async (req, res) => {
         url: url ? String(url) : null,
         metadata: metaString,
         eventId: eventId ? String(eventId) : null,
-        fbp: fbp ? String(fbp) : null,
-        fbc: fbc ? String(fbc) : null,
+        fbp: resolvedFbp,
+        fbc: resolvedFbc,
         customerIp: clientIp || null,
         userAgent
       }
     });
 
     res.status(201).json({ success: true, id: event.id });
+
+    void metaCapi.sendEvent({
+      eventName: String(eventName),
+      eventId: eventId ? String(eventId) : event.id,
+      url: url ? String(url) : req.headers.referer,
+      metadata: typeof metadata === 'string' ? (() => { try { return JSON.parse(metadata); } catch { return {}; } })() : metadata,
+      userData: {
+        clientIp: clientIp || null,
+        userAgent,
+        fbp: resolvedFbp,
+        fbc: resolvedFbc,
+        email: req.user?.email || null,
+        phone: req.user?.phone || null,
+        firstName: req.user?.name || null,
+        externalId: req.user?.id || null,
+      },
+    });
   } catch (error) {
     sendSafeError(res, error);
   }
@@ -2336,7 +2358,8 @@ app.get('/api/admin/pixel-stats', adminAuthenticate, async (req, res) => {
       totalEvents,
       uniqueVisitors: distinctIps.length,
       eventCounts,
-      chartData: Array.from(dayMap.values())
+      chartData: Array.from(dayMap.values()),
+      capi: metaCapi.getStatus(),
     });
   } catch (error) {
     sendSafeError(res, error);
@@ -3740,6 +3763,26 @@ ${itemsListText}
     if (order.customerEmail) {
       sendOrderConfirmationEmail(prisma, order, orderLanguage);
     }
+
+    // Forward Purchase server-side to Meta CAPI using orderNumber as event_id for browser deduplication
+    const orderClientIp = (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || '').toString().split(',')[0].trim();
+    const orderCookies = parseMetaCookies(req.headers.cookie);
+    void metaCapi.sendEvent({
+      eventName: 'Purchase',
+      eventId: order.orderNumber || order.id,
+      url: req.headers.referer || `${siteUrl}/checkout`,
+      metadata: order,
+      userData: {
+        clientIp: orderClientIp || null,
+        userAgent: req.headers['user-agent'] || null,
+        fbp: (typeof req.body?.fbp === 'string' && req.body.fbp.trim()) || orderCookies.fbp || null,
+        fbc: (typeof req.body?.fbc === 'string' && req.body.fbc.trim()) || orderCookies.fbc || null,
+        email: order.customerEmail,
+        phone: order.customerPhone,
+        firstName: order.customerName,
+        externalId: order.userId,
+      },
+    });
   } catch (error) {
     console.error('POST /api/orders error:', error);
     const status = error.status || 500;
