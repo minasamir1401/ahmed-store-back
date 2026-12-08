@@ -4557,7 +4557,7 @@ async function runAutoCleanup() {
   }
 }
 
-app.listen(PORT, LISTEN_HOST, () => {
+const server = app.listen(PORT, LISTEN_HOST, () => {
   console.log(`Server is running on port ${PORT}`);
   if (process.env.WHATSAPP_ENABLED !== 'false') initWhatsApp();
 
@@ -4566,3 +4566,7 @@ app.listen(PORT, LISTEN_HOST, () => {
     setInterval(runAutoCleanup, 24 * 60 * 60 * 1000);
   }
 });
+
+// Keep idle sockets open longer than upstream 60s reverse-proxy / Next.js proxy pools to avoid ECONNRESET.
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
