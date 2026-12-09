@@ -1,5 +1,4 @@
 const { slugify, getProductUrlParam } = require('../utils/slug');
-const { parseProductImages } = require('../utils/productImages');
 const { CATALOG_IMAGE_FORMAT } = require('../utils/catalogImageFormat');
 
 let cachedXml = null;
@@ -66,19 +65,6 @@ async function getFeedProducts(prisma) {
   });
 }
 
-function parseGalleryImages(raw, productId, siteUrl, mainImage) {
-  const seen = new Set(mainImage ? [String(mainImage).trim()] : []);
-  return parseProductImages(raw)
-    .slice(0, 10)
-    .map((source, idx) => {
-      const clean = source.trim();
-      if (!clean || seen.has(clean)) return null;
-      seen.add(clean);
-      return `${siteUrl}/api/catalog/image/${productId}/gallery/${idx}.jpg`;
-    })
-    .filter(Boolean);
-}
-
 function buildProductFeedItem(product, siteUrl) {
   const param = getProductUrlParam(product);
   const link = `${siteUrl}/product/${param}`.replace(/ /g, '%20');
@@ -88,7 +74,8 @@ function buildProductFeedItem(product, siteUrl) {
   const updatedAt = new Date(product.updatedAt).getTime();
   const withVersion = url => `${url}?format=${CATALOG_IMAGE_FORMAT}${Number.isFinite(updatedAt) ? `&v=${updatedAt}` : ''}`;
   const imageLink = withVersion(`${siteUrl}/api/catalog/image/${product.id}.jpg`);
-  const additionalImages = parseGalleryImages(product.images, product.id, siteUrl, product.image).map(withVersion);
+  // Send only the primary product image so Meta Commerce displays Image 1 consistently.
+  const additionalImages = [];
 
   const rawTitle = cleanText(product.title, 150);
   const title = rawTitle.includes('The VitaHub') ? rawTitle : `${rawTitle} | The VitaHub`;

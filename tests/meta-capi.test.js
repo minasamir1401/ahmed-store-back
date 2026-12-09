@@ -14,6 +14,7 @@ test('hash and cookie helpers normalize Egyptian phones and Meta cookies cleanly
   assert.equal(normalizeAndHashEmail('  User@Example.COM '), hashSha256('user@example.com'));
   assert.equal(normalizeAndHashPhone('0100 123 4567'), hashSha256('201001234567'));
   assert.equal(normalizeAndHashPhone('+20 100-123-4567'), hashSha256('201001234567'));
+  assert.equal(normalizeAndHashPhone('01001234567 - 01112223333'), hashSha256('201001234567'));
   assert.deepEqual(
     parseMetaCookies('foo=bar; _fbp=fb.1.1700000000.12345; _fbc=fb.1.1700000001.AbCd'),
     { fbp: 'fb.1.1700000000.12345', fbc: 'fb.1.1700000001.AbCd' }

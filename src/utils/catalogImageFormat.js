@@ -1,7 +1,7 @@
 const sharp = require('sharp');
 
 // Bump both the feed URL and disk cache when the image processing contract changes.
-const CATALOG_IMAGE_FORMAT = 'square-v1';
+const CATALOG_IMAGE_FORMAT = 'square-v2';
 const CATALOG_IMAGE_SIZE = 1024;
 
 async function normalizeCatalogImage(source) {

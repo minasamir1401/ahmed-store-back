@@ -34,7 +34,8 @@ function normalizeAndHashEmail(email) {
 }
 
 function normalizeAndHashPhone(phone) {
-  const digits = String(phone ?? '').replace(/\D+/g, '').replace(/^00+/, '');
+  const primary = String(phone ?? '').split(/\s+-\s+|[,;\n/]+/)[0] || '';
+  const digits = primary.replace(/\D+/g, '').replace(/^00+/, '');
   if (!digits) return null;
   const normalized = /^01[0125]\d{8}$/.test(digits) ? `2${digits}` : digits;
   return normalized.length >= 7 ? hashSha256(normalized) : null;

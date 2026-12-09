@@ -190,16 +190,17 @@ async function serveCatalogProductImage(req, res, prisma, getProductArtwork) {
     let sourceBuffer = null;
     if (framedPath(targetImagePath)) {
       sourceBuffer = await fs.promises.readFile(framedPath(targetImagePath));
-    } else if (fs.existsSync(previousCachePath)) {
+    }
+    if (!sourceBuffer) sourceBuffer = await getSourceBuffer(targetImagePath);
+    if (!sourceBuffer && fs.existsSync(previousCachePath)) {
       sourceBuffer = await fs.promises.readFile(previousCachePath);
-    } else if (!hasBlockedArtwork && fs.existsSync(legacyCachePath)) {
+    } else if (!sourceBuffer && !hasBlockedArtwork && fs.existsSync(legacyCachePath)) {
       const legacyStat = await fs.promises.stat(legacyCachePath);
       const updatedAt = new Date(product.updatedAt).getTime();
       if (legacyStat.size > 500 && Number.isFinite(updatedAt) && legacyStat.mtimeMs >= updatedAt) {
         sourceBuffer = await fs.promises.readFile(legacyCachePath);
       }
     }
-    if (!sourceBuffer) sourceBuffer = await getSourceBuffer(targetImagePath);
 
     // If main image failed, try first gallery image
     if (!sourceBuffer && targetImagePath !== product.image && !excludes(product.image)) {

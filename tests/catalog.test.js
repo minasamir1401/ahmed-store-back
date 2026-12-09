@@ -28,8 +28,8 @@ test('catalog XML feed outputs clean entity-escaped URLs and IDs without CDATA w
   // Verify IDs and URLs are direct XML elements, not wrapped in CDATA
   assert.match(xml, /<g:id>prod_123<\/g:id>/);
   assert.match(xml, /<g:link>https:\/\/the-vitahub\.com\/product\/.*prod_123<\/g:link>/);
-  assert.match(xml, /<g:image_link>https:\/\/the-vitahub\.com\/api\/catalog\/image\/prod_123\.jpg\?format=square-v1<\/g:image_link>/);
-  assert.match(xml, /<g:additional_image_link>https:\/\/the-vitahub\.com\/api\/catalog\/image\/prod_123\/gallery\/0\.jpg\?format=square-v1<\/g:additional_image_link>/);
+  assert.match(xml, /<g:image_link>https:\/\/the-vitahub\.com\/api\/catalog\/image\/prod_123\.jpg\?format=square-v2<\/g:image_link>/);
+  assert.doesNotMatch(xml, /<g:additional_image_link>/);
   assert.match(xml, /<g:item_group_id>prod_123<\/g:item_group_id>/);
 
   // Negative assertion: g:id and image links must NEVER have CDATA
@@ -101,17 +101,17 @@ test('serveCatalogProductImage attaches CORS and CORP headers on fallback and va
   assert.equal(headers['content-type'], 'image/jpeg');
 });
 
-test('XML and CSV include legacy comma-separated gallery images using the same indices as the image server', async () => {
+test('XML and CSV emit only the primary product image without gallery duplicates', async () => {
   invalidateCatalogCache();
   const product = { id: 'legacy', title: 'Legacy product', price: 200, image: '/uploads/front.jpg', images: '/uploads/back.avif, /uploads/side.jpg' };
   const prisma = { product: { findMany: async () => [product] } };
   const xml = await generateFacebookXmlFeed(prisma);
   const csv = await generateFacebookCsvFeed(prisma);
-  for (const index of [0, 1]) {
-    const url = `https://the-vitahub.com/api/catalog/image/legacy/gallery/${index}.jpg?format=square-v1`;
-    assert.ok(xml.includes(`<g:additional_image_link>${url}</g:additional_image_link>`));
-    assert.ok(csv.includes(url));
-  }
+  assert.ok(xml.includes('<g:image_link>https://the-vitahub.com/api/catalog/image/legacy.jpg?format=square-v2</g:image_link>'));
+  assert.ok(!xml.includes('<g:additional_image_link>'));
+  assert.ok(!xml.includes('/gallery/'));
+  assert.ok(csv.includes('https://the-vitahub.com/api/catalog/image/legacy.jpg?format=square-v2'));
+  assert.ok(!csv.includes('/gallery/'));
   invalidateCatalogCache();
 });
 
@@ -128,29 +128,7 @@ test('feed image revisions change when a saved product is updated without changi
   const xml = await generateFacebookXmlFeed({ product: { findMany: async () => [product] } });
   const revision = product.updatedAt.getTime();
   assert.ok(xml.includes(`<g:id>versioned</g:id>`));
-  assert.ok(xml.includes(`/api/catalog/image/versioned.jpg?format=square-v1&amp;v=${revision}</g:image_link>`));
-  assert.ok(xml.includes(`/api/catalog/image/versioned/gallery/0.jpg?format=square-v1&amp;v=${revision}</g:additional_image_link>`));
-  invalidateCatalogCache();
-});
-
-test('feed deduplicates gallery entries matching main or earlier gallery images without shifting indices', async () => {
-  invalidateCatalogCache();
-  const product = {
-    id: 'dedup_prod',
-    title: 'Dedup test',
-    price: 300,
-    image: '/uploads/front.webp',
-    images: JSON.stringify(['/uploads/front.webp', '/uploads/back.webp', '/uploads/back.webp']),
-    updatedAt: new Date('2026-12-06'),
-  };
-  const xml = await generateFacebookXmlFeed({ product: { findMany: async () => [product] } });
-  const csv = await generateFacebookCsvFeed({ product: { findMany: async () => [product] } });
-  const revision = product.updatedAt.getTime();
-  assert.ok(xml.includes(`/api/catalog/image/dedup_prod.jpg?format=square-v1&amp;v=${revision}</g:image_link>`));
-  assert.ok(!xml.includes(`/api/catalog/image/dedup_prod/gallery/0.jpg`));
-  assert.ok(xml.includes(`/api/catalog/image/dedup_prod/gallery/1.jpg?format=square-v1&amp;v=${revision}</g:additional_image_link>`));
-  assert.ok(!xml.includes(`/api/catalog/image/dedup_prod/gallery/2.jpg`));
-  assert.ok(!csv.includes(`/gallery/0.jpg`));
-  assert.ok(csv.includes(`/gallery/1.jpg`));
+  assert.ok(xml.includes(`/api/catalog/image/versioned.jpg?format=square-v2&amp;v=${revision}</g:image_link>`));
+  assert.ok(!xml.includes(`<g:additional_image_link>`));
   invalidateCatalogCache();
 });

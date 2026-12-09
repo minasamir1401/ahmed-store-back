@@ -65,9 +65,9 @@ test('existing valid cached photos survive deployment even when the external sou
   assert.equal(metadata.height, 1024);
   const second = await service.request();
   assert.equal(second.headers['X-Catalog-Image-Cache'], 'HIT');
-  assert.match(second.file, /migration_[a-f0-9]{16}_square-v1\.jpg$/);
+  assert.match(second.file, /migration_[a-f0-9]{16}_square-v2\.jpg$/);
   // The last release's source-keyed cache is still valid after a description edit.
-  service.files.set(second.file.replace('_square-v1', ''), { buffer: cached, time: Date.parse('2026-10-19') });
+  service.files.set(second.file.replace('_square-v2', ''), { buffer: cached, time: Date.parse('2026-10-19') });
   service.files.delete(second.file);
   service.files.delete(path.resolve(__dirname, '../uploads/catalog-cache/migration.jpg'));
   product.updatedAt = new Date('2026-10-25');
