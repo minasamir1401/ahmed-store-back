@@ -71,6 +71,8 @@ model Product {
   imageHeight   Int?
   sizes         String?
   tag           String?
+  seoTitle      String?
+  seoTitleEn    String?
   seoKeywords   String?
   seoDesc       String?
   category      Category @relation(fields: [categoryId], references: [id])

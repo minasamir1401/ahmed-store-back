@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { generateFacebookXmlFeed, generateFacebookCsvFeed, invalidateCatalogCache } = require('../src/services/catalogFeedService');
+const { generateFacebookXmlFeed, generateGoogleMerchantXmlFeed, generateFacebookCsvFeed, invalidateCatalogCache } = require('../src/services/catalogFeedService');
 
 test('catalog XML feed outputs clean entity-escaped URLs and IDs without CDATA wrappers', async () => {
   const mockPrisma = {
@@ -130,5 +130,30 @@ test('feed image revisions change when a saved product is updated without changi
   assert.ok(xml.includes(`<g:id>versioned</g:id>`));
   assert.ok(xml.includes(`/api/catalog/image/versioned.jpg?format=square-v2&amp;v=${revision}</g:image_link>`));
   assert.ok(!xml.includes(`<g:additional_image_link>`));
+  invalidateCatalogCache();
+});
+
+test('Google Merchant XML feed emits clean manufacturer brand, gtin/mpn from specs, and valid availability', async () => {
+  invalidateCatalogCache();
+  const product = {
+    id: 'gmc_prod_1',
+    title: 'NOW Vitamin D3 5000 IU',
+    seoDesc: 'Original Vitamin D3 softgels in Egypt.',
+    price: 450,
+    oldPrice: 520,
+    image: '/uploads/vitd3.jpg',
+    specifications: JSON.stringify([{ label: 'Barcode / GTIN', value: '733739003737' }, { label: 'SKU', value: 'NOW-00373' }]),
+    createdAt: new Date('2026-12-01'),
+    updatedAt: new Date('2026-12-06'),
+    category: { name: 'فيتامينات ومعادن', nameEn: 'Vitamins' },
+    brand: { name: 'NOW Foods', nameEn: 'NOW Foods' },
+  };
+  const xml = await generateGoogleMerchantXmlFeed({ product: { findMany: async () => [product] } }, 'https://the-vitahub.com');
+  assert.match(xml, /<g:brand><!\[CDATA\[NOW Foods\]\]><\/g:brand>/);
+  assert.doesNotMatch(xml, /The VitaHub - NOW Foods/);
+  assert.match(xml, /<g:gtin>733739003737<\/g:gtin>/);
+  assert.match(xml, /<g:mpn>NOW-00373<\/g:mpn>/);
+  assert.match(xml, /<g:identifier_exists>true<\/g:identifier_exists>/);
+  assert.match(xml, /<g:availability>in_stock<\/g:availability>/);
   invalidateCatalogCache();
 });

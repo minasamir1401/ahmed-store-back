@@ -3,7 +3,7 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 
 const UPLOADS_DIR = path.resolve(__dirname, '../../uploads');
-const FRAME_URL_PATTERN = /^\/uploads\/product-frames\/v[23]-[a-f0-9]{64}\.(?:jpg|webp)$/;
+const FRAME_URL_PATTERN = /^\/uploads\/product-frames\/v[2-9]-[a-f0-9]{64}\.(?:jpg|webp)$/;
 
 function localUploadName(source) {
   if (typeof source !== 'string' || !source.trim()) return null;
@@ -66,7 +66,7 @@ async function writeAtomic(file, contents) {
 function retiredUploadHandler(uploadsDir = UPLOADS_DIR) {
   return async (req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-    const framedJpgMatch = req.path.match(/^\/product-frames\/(v[23]-[a-f0-9]{64})\.jpg$/);
+    const framedJpgMatch = req.path.match(/^\/product-frames\/(v[2-9]-[a-f0-9]{64})\.jpg$/);
     if (framedJpgMatch) {
       const webpFile = path.join(uploadsDir, 'product-frames', `${framedJpgMatch[1]}.webp`);
       try {

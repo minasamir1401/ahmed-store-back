@@ -17,10 +17,12 @@ const { notifyGoogleIndexing } = require('./src/services/googleIndexingService')
 const { sendOrderConfirmationEmail, sendAdminOrderNotificationEmail } = require('./src/services/emailService');
 const {
   generateFacebookXmlFeed,
+  generateGoogleMerchantXmlFeed,
   generateFacebookCsvFeed,
   getCatalogFeedStats,
   invalidateCatalogCache,
 } = require('./src/services/catalogFeedService');
+const { slugify, getProductUrlParam } = require('./src/utils/slug');
 const { serveCatalogProductImage } = require('./src/services/catalogImageService');
 const { BANNER_IMAGE_ERROR, createProductArtworkGuard, hideProductArtwork } = require('./src/services/productArtworkService');
 const { parseProductImages } = require('./src/utils/productImages');
@@ -28,6 +30,19 @@ const { FRAME_JOB_KEY, FRAME_REVIEW_KEY, FrameSourceError, createProductFrameSer
 const { createImageWebpOptimizationService } = require('./src/services/imageWebpOptimizationService');
 const { retiredUploadHandler } = require('./src/utils/productFrameFiles');
 const { createMetaCapiDispatcher, parseMetaCookies } = require('./src/services/metaCapiService');
+const {
+  SEO_SETTING_KEYS,
+  SENSITIVE_SEO_SETTING_KEYS,
+  auditSingleProduct,
+  runCatalogSeoAudit,
+  resolveSeoSettings,
+  getMaskedSeoSettings,
+  generateSeoSuggestionForProduct,
+  applyApprovedSeoChanges,
+  getSeoModificationHistory,
+  rollbackSeoModification,
+} = require('./src/services/seoAuditorService');
+const { autofillProductFromOpenSearch, enrichAuditorSuggestion, normalizeBarcode } = require('./src/services/openProductAutofillService');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -58,24 +73,6 @@ async function hasProductBanner(image, images) {
 const PORT = process.env.PORT || 5000;
 const LISTEN_HOST = process.env.VITAHUB_LISTEN_HOST || '0.0.0.0';
 const SITE_URL = (process.env.SITE_URL || 'https://the-vitahub.com').replace(/\/+$/, '');
-
-// Slug helpers for product URLs
-function slugify(text) {
-  if (!text) return '';
-  return text
-    .toLowerCase()
-    .trim()
-    .replace(/[^\w\s\u0600-\u06FF-]/g, '') // Keep alphanumeric, spaces, Arabic letters, and dashes
-    .replace(/[\s_]+/g, '-')              // Replace spaces/underscores with dashes
-    .replace(/-+/g, '-')                  // Collapse multiple dashes
-    .replace(/^-+|-+$/g, '');             // Trim leading/trailing dashes
-}
-
-function getProductUrlParam(product) {
-  const source = product.titleEn || product.title || '';
-  const slug = slugify(source);
-  return slug ? `${slug}-${product.id}` : product.id;
-}
 
 const publicUserSelect = { id: true, email: true, name: true, phone: true, role: true };
 const GOOGLE_TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo';
@@ -318,6 +315,12 @@ const pick = (source, allowedKeys) => {
     if (source[key] !== undefined) result[key] = source[key];
   }
   return result;
+};
+
+const optionalSizePrice = (value, fallback) => {
+  if (value == null || String(value).trim() === '') return fallback;
+  const price = Number(value);
+  return Number.isFinite(price) && price >= 0 ? price : fallback;
 };
 
 // ── Auth Middlewares ──────────────────────────────────────────
@@ -1243,11 +1246,260 @@ function triggerSeoQueueProcessing() {
 }
 
 
+async function translateViaGoogleChunks(text, from = 'en', to = 'ar') {
+  const chunks = splitTranslationText(String(text || '').trim());
+  const out = [];
+  for (const c of chunks) {
+    out.push(await translateChunk(c, from, to));
+  }
+  return out.join('\n').trim();
+}
+
+// ── Product SEO Auditor & Optimizer Routes ─────────────────────
+app.get(['/api/admin/seo-auditor/settings', '/api/admin/seo-optimizer/settings'], adminAuthenticate, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const settings = await resolveSeoSettings(prisma);
+    res.json(getMaskedSeoSettings(settings));
+  } catch (error) {
+    sendSafeError(res, error, 'تعذر جلب إعدادات محرك البحث المفتوح لـ SEO.');
+  }
+});
+
+app.post(['/api/admin/seo-auditor/settings', '/api/admin/seo-optimizer/settings'], adminAuthenticate, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const payload = req.body || {};
+    const validCountries = new Set(['eg', 'sa', 'ae', 'kw', 'jo', 'us', 'gb']);
+
+    for (const key of SEO_SETTING_KEYS) {
+      if (payload[key] === undefined || payload[key] === null) continue;
+      if (key === 'seo_search_country') {
+        const country = String(payload[key]).trim().toLowerCase();
+        if (!validCountries.has(country)) {
+          return res.status(400).json({ error: 'الدولة المستهدفة للبحث غير مدعومة.' });
+        }
+        await setSetting(prisma, key, country);
+      } else {
+        const boolVal = payload[key] === true || String(payload[key]).toLowerCase() === 'true' ? 'true' : 'false';
+        await setSetting(prisma, key, boolVal);
+      }
+    }
+
+    const updated = await resolveSeoSettings(prisma);
+    res.json({ success: true, message: 'تم حفظ إعدادات البحث في Google والمصادر المفتوحة بنجاح.', settings: getMaskedSeoSettings(updated) });
+  } catch (error) {
+    sendSafeError(res, error, 'تعذر حفظ إعدادات البحث.');
+  }
+});
+
+app.post(['/api/admin/seo-auditor/scan', '/api/admin/seo-optimizer/scan'], adminAuthenticate, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const products = await prisma.product.findMany({
+      orderBy: { createdAt: 'desc' },
+      include: {
+        category: { select: { id: true, name: true, nameEn: true } },
+        brand: { select: { id: true, name: true, nameEn: true } },
+      },
+    });
+    const audit = runCatalogSeoAudit(products, SITE_URL);
+    res.json(audit);
+  } catch (error) {
+    sendSafeError(res, error, 'تعذر تنفيذ الفحص الشامل لـ SEO المنتجات.');
+  }
+});
+
+app.post(['/api/admin/seo-auditor/suggest', '/api/admin/seo-optimizer/suggest'], adminAuthenticate, adminLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const requestedIds = Array.isArray(req.body?.productIds)
+      ? req.body.productIds.map((id) => String(id).trim()).filter(Boolean).slice(0, 10)
+      : [];
+
+    if (requestedIds.length === 0) {
+      return res.status(400).json({ error: 'حدد منتجاً واحداً على الأقل لإنشاء اقتراحات SEO.' });
+    }
+
+    const [allProducts, blogs, settings] = await Promise.all([
+      prisma.product.findMany({
+        orderBy: { createdAt: 'desc' },
+        include: {
+          category: { select: { id: true, name: true, nameEn: true } },
+          brand: { select: { id: true, name: true, nameEn: true } },
+        },
+      }),
+      prisma.blog.findMany({ select: { id: true, title: true, category: true } }),
+      resolveSeoSettings(prisma),
+    ]);
+
+    const customUrlsText = normalizeString(req.body?.customUrlsText, 1200);
+    const audit = runCatalogSeoAudit(allProducts, SITE_URL);
+    const auditById = new Map(audit.results.map((r) => [r.id, r]));
+    const productById = new Map(allProducts.map((p) => [p.id, p]));
+
+    const suggestions = [];
+    for (const id of requestedIds) {
+      const product = productById.get(id);
+      const auditItem = auditById.get(id);
+      if (!product || !auditItem) continue;
+
+      const generated = await generateSeoSuggestionForProduct(product, auditItem, settings, {
+        customUrlsText,
+        blogs,
+        siteUrl: SITE_URL,
+      });
+      const enriched = await enrichAuditorSuggestion(generated, product, auditItem, settings, translateViaGoogleChunks);
+      suggestions.push(enriched);
+    }
+
+    res.json({
+      count: suggestions.length,
+      searchMode: 'google_open_search',
+      suggestions,
+    });
+  } catch (error) {
+    sendSafeError(res, error, 'تعذر توليد اقتراحات SEO للمنتجات المحددة.');
+  }
+});
+
+app.post(['/api/admin/seo-auditor/apply', '/api/admin/seo-optimizer/apply'], adminAuthenticate, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const approvals = Array.isArray(req.body?.approvals) ? req.body.approvals.slice(0, 50) : [];
+    if (approvals.length === 0) {
+      return res.status(400).json({ error: 'لا توجد تعديلات معتمدة للحفظ.' });
+    }
+
+    const result = await applyApprovedSeoChanges(prisma, approvals, req.user, req.ip);
+
+    if (result.applied.length > 0) {
+      invalidateCatalogCache();
+      for (const item of result.applied.slice(0, 10)) {
+        notifyGoogleIndexing(`${SITE_URL}/product/${item.productId}`, 'URL_UPDATED');
+      }
+    }
+
+    res.json(result);
+  } catch (error) {
+    sendSafeError(res, error, 'تعذر حفظ تعديلات SEO المعتمدة.');
+  }
+});
+
+app.get(['/api/admin/seo-auditor/history', '/api/admin/seo-optimizer/history'], adminAuthenticate, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const limit = parsePositiveInt(req.query.limit, 60, 200);
+    const history = await getSeoModificationHistory(prisma, limit);
+    res.json({ history });
+  } catch (error) {
+    sendSafeError(res, error, 'تعذر جلب سجل تعديلات SEO.');
+  }
+});
+
+app.post(['/api/admin/seo-auditor/rollback/:logId', '/api/admin/seo-optimizer/rollback/:logId'], adminAuthenticate, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const restored = await rollbackSeoModification(prisma, req.params.logId, req.user, req.ip);
+    invalidateCatalogCache();
+    notifyGoogleIndexing(`${SITE_URL}/product/${restored.productId}`, 'URL_UPDATED');
+    res.json({ success: true, message: 'تمت استعادة بيانات SEO القديمة بنجاح.', ...restored });
+  } catch (error) {
+    sendSafeError(res, error, error.message || 'تعذر استرجاع البيانات القديمة.');
+  }
+});
+
+app.post(['/api/admin/products/open-autofill', '/api/admin/seo-optimizer/product-autofill'], adminAuthenticate, adminLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const title = normalizeString(req.body?.title, 250);
+    const titleEn = normalizeString(req.body?.titleEn, 250);
+    if (!title && !titleEn) {
+      return res.status(400).json({ error: 'يرجى إدخال اسم المنتج بالعربية أو الإنجليزية أولاً.' });
+    }
+
+    const brandId = normalizeString(req.body?.brandId, 80);
+    const categoryId = normalizeString(req.body?.categoryId, 80);
+    const productId = normalizeString(req.body?.productId, 80);
+    const rawBarcode = normalizeString(req.body?.barcode, 40);
+    const barcode = normalizeBarcode(rawBarcode);
+    if (rawBarcode && !barcode) {
+      return res.status(400).json({ error: 'الباركود غير صالح. راجع الأرقام المطبوعة على العبوة.' });
+    }
+
+    const [brandRow, categoryRow, existingProduct, settings] = await Promise.all([
+      brandId ? prisma.brand.findUnique({ where: { id: brandId }, select: { id: true, name: true, nameEn: true } }) : Promise.resolve(null),
+      categoryId ? prisma.category.findUnique({ where: { id: categoryId }, select: { id: true, name: true, nameEn: true } }) : Promise.resolve(null),
+      productId
+        ? prisma.product.findUnique({
+            where: { id: productId },
+            include: {
+              brand: { select: { id: true, name: true, nameEn: true } },
+              category: { select: { id: true, name: true, nameEn: true } },
+            },
+          })
+        : Promise.resolve(null),
+      resolveSeoSettings(prisma),
+    ]);
+
+    const result = await autofillProductFromOpenSearch({
+      title,
+      titleEn,
+      barcode,
+      brandName: normalizeString(req.body?.brandName, 120) || brandRow?.nameEn || brandRow?.name || existingProduct?.brand?.nameEn || existingProduct?.brand?.name || '',
+      categoryName: normalizeString(req.body?.categoryName, 120) || categoryRow?.name || existingProduct?.category?.name || '',
+      price: req.body?.price,
+      existingProduct,
+      settings,
+      translateFn: translateViaGoogleChunks,
+    });
+
+    res.json(result);
+  } catch (error) {
+    sendSafeError(res, error, 'تعذر إكمال بيانات المنتج من بحث Google والمصادر المفتوحة.');
+  }
+});
+
 app.post('/api/admin/products/:id/generate-seo', adminAuthenticate, async (req, res) => {
   try {
-    const provider = req.body.provider || 'openrouter';
-    const result = await generateAndSaveProductSEO(req.params.id, true, provider);
-    res.json(result);
+    const product = await prisma.product.findUnique({
+      where: { id: req.params.id },
+      include: {
+        brand: { select: { id: true, name: true, nameEn: true } },
+        category: { select: { id: true, name: true, nameEn: true } },
+      },
+    });
+    if (!product) return res.status(404).json({ error: 'المنتج غير موجود' });
+
+    const settings = await resolveSeoSettings(prisma);
+    const auditItem = auditSingleProduct(
+      product,
+      { titleCounts: new Map(), seoTitleCounts: new Map(), seoDescCounts: new Map(), descCounts: new Map() },
+      [],
+      SITE_URL
+    );
+    const generated = await generateSeoSuggestionForProduct(product, auditItem, settings);
+
+    const updated = await prisma.product.update({
+      where: { id: product.id },
+      data: {
+        seoTitle: generated.suggestion.seoTitle || undefined,
+        seoTitleEn: generated.suggestion.seoTitleEn || undefined,
+        seoDesc: generated.suggestion.seoDesc || undefined,
+        seoDescEn: generated.suggestion.seoDescEn || undefined,
+        seoKeywords: generated.suggestion.seoKeywords || undefined,
+        seoKeywordsEn: generated.suggestion.seoKeywordsEn || undefined,
+        imageAlt: generated.suggestion.imageAlt || undefined,
+      },
+    });
+    invalidateCatalogCache();
+    notifyGoogleIndexing(`${SITE_URL}/product/${getProductUrlParam(updated)}`, 'URL_UPDATED');
+    res.json({
+      success: true,
+      searchMode: 'google_open_search',
+      sourcesUsed: generated.sourcesUsed,
+      product: updated,
+    });
   } catch (error) {
     sendSafeError(res, error, 'حدث خطأ أثناء إنشاء بيانات تحسين محركات البحث');
   }
@@ -2000,9 +2252,7 @@ app.post('/api/cart', authenticate, async (req, res) => {
         try {
           const options = JSON.parse(dbProd.sizeOptions);
           const selected = Array.isArray(options) ? options.find(o => String(o.size) === item.size) : null;
-          if (selected && Number.isFinite(Number(selected.price))) {
-            price = Number(selected.price);
-          }
+          price = optionalSizePrice(selected?.price, price);
         } catch (e) {}
       }
       return {
@@ -2151,7 +2401,7 @@ app.get('/api/admin/settings', adminAuthenticate, async (req, res) => {
     if (!settings.admin_notification_email) settings.admin_notification_email = process.env.ADMIN_NOTIFICATION_EMAIL || 'the.vitaminshub@gmail.com';
 
     // Mask sensitive keys — show only last 4 chars
-    const SENSITIVE_KEYS = ['resend_api_key'];
+    const SENSITIVE_KEYS = ['resend_api_key', ...SENSITIVE_SEO_SETTING_KEYS];
     for (const key of SENSITIVE_KEYS) {
       if (settings[key] && settings[key].length > 4) {
         settings[key] = `***${settings[key].slice(-4)}`;
@@ -2563,9 +2813,17 @@ app.get('/api/brands', async (req, res) => {
   try {
     res.set('Cache-Control', 'public, max-age=300, s-maxage=300, stale-while-revalidate=600');
     const brands = await prisma.brand.findMany({
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
+      include: {
+        _count: {
+          select: { products: true }
+        }
+      }
     });
-    res.json(brands);
+    res.json(brands.map(brand => ({
+      ...brand,
+      productCount: brand._count ? brand._count.products : 0
+    })));
   } catch (error) {
     sendSafeError(res, error);
   }
@@ -2809,33 +3067,84 @@ Answer with ONLY the domain name, nothing else. Do not write introductory text, 
   }
 });
 
+const PRODUCT_CARD_SELECT = {
+  id: true,
+  title: true,
+  titleEn: true,
+  price: true,
+  oldPrice: true,
+  discountType: true,
+  discountValue: true,
+  image: true,
+  images: true,
+  imageAlt: true,
+  imageWidth: true,
+  imageHeight: true,
+  sizes: true,
+  tag: true,
+  categoryId: true,
+  brandId: true,
+  createdAt: true,
+  updatedAt: true,
+  category: { select: { id: true, name: true, nameEn: true, image: true } },
+  brand: { select: { id: true, name: true, nameEn: true, image: true } }
+};
+
+async function findEntityByIdOrSlug(model, param) {
+  if (!param) return null;
+  const direct = await model.findUnique({ where: { id: param } });
+  if (direct) return direct;
+
+  // Support trailing CUID pattern (`slug-cuid`) as well as pure name slugs.
+  const trailingMatch = String(param).match(/-(c[a-z0-9]{20,})$/i);
+  if (trailingMatch) {
+    const byTrailingId = await model.findUnique({ where: { id: trailingMatch[1] } });
+    if (byTrailingId) return byTrailingId;
+  }
+
+  const normalizedParam = slugify(decodeURIComponent(String(param)));
+  if (!normalizedParam) return null;
+  const all = await model.findMany({ select: { id: true, name: true, nameEn: true } });
+  const match = all.find(
+    (entry) => slugify(entry.nameEn) === normalizedParam || slugify(entry.name) === normalizedParam
+  );
+  return match ? model.findUnique({ where: { id: match.id } }) : null;
+}
+
 app.get('/api/brands/:id', async (req, res) => {
   try {
     res.set('Cache-Control', 'public, max-age=300, s-maxage=300, stale-while-revalidate=600');
     const page = parsePositiveInt(req.query.page, 1, 100000);
     const limit = parsePositiveInt(req.query.limit, 24, 100);
     const skip = (page - 1) * limit;
-    const brand = await prisma.brand.findUnique({
-      where: { id: req.params.id },
-      include: {
-        products: {
-          skip,
-          take: limit,
-          orderBy: { createdAt: 'desc' },
-          select: {
-            id: true, title: true, titleEn: true, price: true, oldPrice: true,
-            image: true, tag: true, categoryId: true, brandId: true, createdAt: true
-          }
-        },
-        _count: { select: { products: true } }
-      }
-    });
+
+    const brand = await findEntityByIdOrSlug(prisma.brand, req.params.id);
     if (!brand) return res.status(404).json({ error: 'Not found' });
+
+    const where = { brandId: brand.id };
+    // Imports can share a timestamp. Use a stable tie-breaker across catalog pages.
+    let orderBy = [{ createdAt: 'desc' }, { id: 'desc' }];
+    if (req.query.sortBy === 'price-asc') orderBy = [{ price: 'asc' }, { id: 'desc' }];
+    if (req.query.sortBy === 'price-desc') orderBy = [{ price: 'desc' }, { id: 'desc' }];
+
+    const [products, totalProducts] = await Promise.all([
+      prisma.product.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy,
+        select: PRODUCT_CARD_SELECT
+      }),
+      prisma.product.count({ where })
+    ]);
+
     const { excludes } = await getProductArtwork();
     res.json({
       ...brand,
-      products: brand.products.map(product => hideProductArtwork(product, excludes)),
-      totalProducts: brand._count.products, page, limit
+      products: products.map(product => hideProductArtwork(product, excludes)),
+      totalProducts,
+      page,
+      limit
     });
   } catch (error) {
     sendSafeError(res, error);
@@ -2903,6 +3212,21 @@ app.get('/api/catalog/feed.xml', async (req, res) => {
   }
 });
 
+app.get('/api/catalog/google-feed.xml', async (req, res) => {
+  try {
+    const siteUrl = (process.env.SITE_URL || 'https://the-vitahub.com').replace(/\/+$/, '');
+    const xml = await generateGoogleMerchantXmlFeed(prisma, siteUrl);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=1800, s-maxage=3600');
+    res.send(xml);
+  } catch (error) {
+    console.error('Error generating google-feed.xml:', error);
+    sendSafeError(res, error);
+  }
+});
+
 app.get('/api/catalog/facebook-feed.csv', async (req, res) => {
   try {
     const siteUrl = (process.env.SITE_URL || 'https://the-vitahub.com').replace(/\/+$/, '');
@@ -2937,6 +3261,81 @@ app.get('/api/catalog/image/:productId/gallery/:galleryIndex.jpg', async (req, r
 });
 
 // ── Products Endpoints ────────────────────────────────────────
+app.get('/api/home', async (req, res) => {
+  try {
+    res.set('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
+    const [hero, rawCategories, rawBrands, offers, latestProducts, saleProducts, totalProducts] = await Promise.all([
+      prisma.hero.findUnique({ where: { id: 'hero-section' } }),
+      prisma.category.findMany({ include: { _count: { select: { products: true } } } }),
+      prisma.brand.findMany({
+        orderBy: { createdAt: 'desc' },
+        include: { _count: { select: { products: true } } }
+      }),
+      prisma.offer.findMany(),
+      prisma.product.findMany({
+        take: 12,
+        orderBy: { createdAt: 'desc' },
+        select: PRODUCT_CARD_SELECT
+      }),
+      prisma.product.findMany({
+        where: {
+          OR: [
+            { oldPrice: { not: null } },
+            { discountValue: { not: null } }
+          ]
+        },
+        take: 12,
+        orderBy: { updatedAt: 'desc' },
+        select: PRODUCT_CARD_SELECT
+      }),
+      prisma.product.count()
+    ]);
+
+    const categories = rawCategories.map(cat => ({
+      ...cat,
+      count: cat._count ? cat._count.products : 0
+    }));
+
+    const brands = rawBrands.map(brand => ({
+      ...brand,
+      productCount: brand._count ? brand._count.products : 0
+    }));
+
+    const topCategories = categories.filter(c => c.count > 0).slice(0, 6);
+    const categoryBuckets = await Promise.all(
+      topCategories.map(cat =>
+        prisma.product.findMany({
+          where: { categoryId: cat.id },
+          take: 8,
+          orderBy: { createdAt: 'desc' },
+          select: PRODUCT_CARD_SELECT
+        })
+      )
+    );
+
+    const { excludes } = await getProductArtwork();
+    const sanitizeList = list => list.map(p => hideProductArtwork(p, excludes));
+
+    const mergedById = new Map();
+    for (const p of [...latestProducts, ...saleProducts, ...categoryBuckets.flat()]) {
+      if (!mergedById.has(p.id)) mergedById.set(p.id, hideProductArtwork(p, excludes));
+    }
+
+    res.json({
+      hero,
+      categories,
+      brands,
+      offers,
+      totalProducts,
+      latestProducts: sanitizeList(latestProducts),
+      saleProducts: sanitizeList(saleProducts),
+      products: Array.from(mergedById.values())
+    });
+  } catch (error) {
+    sendSafeError(res, error);
+  }
+});
+
 app.get('/api/products', async (req, res) => {
   try {
     res.set('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
@@ -2955,6 +3354,9 @@ app.get('/api/products', async (req, res) => {
     const where = {
       ...(req.query.categoryId ? { categoryId: { in: String(req.query.categoryId).split(',') } } : {}),
       ...(req.query.brandId ? { brandId: { in: String(req.query.brandId).split(',') } } : {}),
+      ...(req.query.discounted === 'true'
+        ? { OR: [{ oldPrice: { not: null } }, { discountValue: { not: null } }] }
+        : {}),
       ...(Object.keys(priceFilter).length > 0 ? { price: priceFilter } : {}),
       ...(q ? {
         AND: q.trim().split(/[\\s-]+/).filter(Boolean).map(term => ({
@@ -2968,34 +3370,12 @@ app.get('/api/products', async (req, res) => {
       } : {})
     };
 
-    let orderBy = { createdAt: 'desc' };
-    if (req.query.sortBy === 'price-asc') orderBy = { price: 'asc' };
-    if (req.query.sortBy === 'price-desc') orderBy = { price: 'desc' };
+    // Imports can share a timestamp. Use a stable tie-breaker across catalog pages.
+    let orderBy = [{ createdAt: 'desc' }, { id: 'desc' }];
+    if (req.query.sortBy === 'price-asc') orderBy = [{ price: 'asc' }, { id: 'desc' }];
+    if (req.query.sortBy === 'price-desc') orderBy = [{ price: 'desc' }, { id: 'desc' }];
 
     const isFull = req.query.full === 'true';
-    const cardSelect = {
-      id: true,
-      title: true,
-      titleEn: true,
-      price: true,
-      oldPrice: true,
-      discountType: true,
-      discountValue: true,
-      image: true,
-      images: true,
-      imageAlt: true,
-      imageWidth: true,
-      imageHeight: true,
-      sizes: true,
-      tag: true,
-      categoryId: true,
-      brandId: true,
-      createdAt: true,
-      updatedAt: true,
-      category: { select: { id: true, name: true, nameEn: true, image: true } },
-      brand: { select: { id: true, name: true, nameEn: true, image: true } }
-    };
-
     const findArgs = {
       where,
       skip,
@@ -3004,11 +3384,11 @@ app.get('/api/products', async (req, res) => {
       ...(isFull
         ? {
             include: {
-              category: { select: { id: true, name: true, image: true } },
-              brand: { select: { id: true, name: true, image: true } }
+              category: { select: { id: true, name: true, nameEn: true, image: true } },
+              brand: { select: { id: true, name: true, nameEn: true, image: true } }
             }
           }
-        : { select: cardSelect }
+        : { select: PRODUCT_CARD_SELECT }
       )
     };
 
@@ -3038,17 +3418,56 @@ app.get('/api/products/:id', async (req, res) => {
     if (!product) return res.status(404).json({ error: 'Not found' });
     const { excludes } = await getProductArtwork();
     const visible = hideProductArtwork(product, excludes);
-    const imageId = parseDbImageUrl(visible.image);
-    if (!imageId) return res.json(visible);
-    const imageMeta = await prisma.imageStore.findUnique({
-      where: { id: imageId },
-      select: { altText: true, width: true, height: true }
-    });
     res.json({
       ...visible,
-      imageAlt: visible.imageAlt || imageMeta?.altText || visible.title,
-      imageWidth: visible.imageWidth || imageMeta?.width,
-      imageHeight: visible.imageHeight || imageMeta?.height
+      imageAlt: visible.imageAlt || visible.title
+    });
+  } catch (error) {
+    sendSafeError(res, error);
+  }
+});
+
+app.get('/api/products/:id/related', async (req, res) => {
+  try {
+    res.set('Cache-Control', 'public, max-age=120, s-maxage=300, stale-while-revalidate=600');
+    const limit = parsePositiveInt(req.query.limit, 4, 12);
+    const current = await prisma.product.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, categoryId: true, brandId: true }
+    });
+    if (!current) return res.status(404).json({ error: 'Not found' });
+
+    const sameCategory = current.categoryId
+      ? await prisma.product.findMany({
+          where: { id: { not: current.id }, categoryId: current.categoryId },
+          take: limit,
+          orderBy: { createdAt: 'desc' },
+          select: PRODUCT_CARD_SELECT
+        })
+      : [];
+
+    let related = sameCategory;
+    if (related.length < limit) {
+      const seenIds = [current.id, ...related.map(p => p.id)];
+      const extra = await prisma.product.findMany({
+        where: { id: { notIn: seenIds } },
+        take: limit - related.length,
+        orderBy: { createdAt: 'desc' },
+        select: PRODUCT_CARD_SELECT
+      });
+      related = [...related, ...extra];
+    }
+
+    const medicalTips = await prisma.medicalTip.findMany({
+      take: 3,
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, title: true, titleEn: true, content: true, contentEn: true, image: true, createdAt: true }
+    });
+
+    const { excludes } = await getProductArtwork();
+    res.json({
+      relatedProducts: related.map(p => hideProductArtwork(p, excludes)),
+      medicalTips
     });
   } catch (error) {
     sendSafeError(res, error);
@@ -3058,7 +3477,7 @@ app.get('/api/products/:id', async (req, res) => {
 app.post('/api/products', adminAuthenticate, async (req, res) => {
   const { 
     title, titleEn, desc, descEn, features, featuresEn, price, oldPrice, discountType, discountValue, 
-    image, images, imageAlt, imageWidth, imageHeight, sizes, tag, seoKeywords, seoDesc, categoryId, brandId,
+    image, images, imageAlt, imageWidth, imageHeight, sizes, tag, seoTitle, seoTitleEn, seoKeywords, seoDesc, categoryId, brandId,
     sizeOptions, specifications, keyInfo, certifications, usage, ingredients,
     usageEn, ingredientsEn, supplementFacts, warnings, warningsEn, disclaimer, disclaimerEn,
     seoKeywordsEn, seoDescEn, dosageCalculator, faqs, expiryDate
@@ -3073,7 +3492,7 @@ app.post('/api/products', adminAuthenticate, async (req, res) => {
     const product = await prisma.product.create({
       data: { 
         title: cleanTitle, titleEn, desc, descEn, features, featuresEn, price: cleanPrice, oldPrice, discountType, discountValue, 
-        image: cleanImage, images, imageAlt: cleanImageAlt, imageWidth, imageHeight, sizes, tag, seoKeywords, seoDesc, categoryId, brandId,
+        image: cleanImage, images, imageAlt: cleanImageAlt, imageWidth, imageHeight, sizes, tag, seoTitle, seoTitleEn, seoKeywords, seoDesc, categoryId, brandId,
         sizeOptions, specifications, keyInfo, certifications, usage, usageEn, ingredients, ingredientsEn,
         supplementFacts, warnings, warningsEn, disclaimer, disclaimerEn, seoKeywordsEn, seoDescEn, dosageCalculator, faqs, expiryDate
       }
@@ -3194,7 +3613,7 @@ app.post('/api/products/import-excel', adminAuthenticate, (req, res, next) => {
 app.patch('/api/products/:id', adminAuthenticate, async (req, res) => {
   const { 
     title, titleEn, desc, descEn, features, featuresEn, price, oldPrice, discountType, discountValue, 
-    image, images, imageAlt, imageWidth, imageHeight, sizes, tag, seoKeywords, seoDesc, categoryId, brandId,
+    image, images, imageAlt, imageWidth, imageHeight, sizes, tag, seoTitle, seoTitleEn, seoKeywords, seoDesc, categoryId, brandId,
     sizeOptions, specifications, keyInfo, certifications, usage, ingredients,
     usageEn, ingredientsEn, supplementFacts, warnings, warningsEn, disclaimer, disclaimerEn,
     seoKeywordsEn, seoDescEn, dosageCalculator, faqs, expiryDate
@@ -3207,7 +3626,7 @@ app.patch('/api/products/:id', adminAuthenticate, async (req, res) => {
       where: { id: req.params.id },
       data: { 
         title, titleEn, desc, descEn, features, featuresEn, price: cleanPrice, oldPrice, discountType, discountValue, 
-        image, images, imageAlt: cleanImageAlt, imageWidth, imageHeight, sizes, tag, seoKeywords, seoDesc, categoryId, brandId,
+        image, images, imageAlt: cleanImageAlt, imageWidth, imageHeight, sizes, tag, seoTitle, seoTitleEn, seoKeywords, seoDesc, categoryId, brandId,
         sizeOptions, specifications, keyInfo, certifications, usage, usageEn, ingredients, ingredientsEn,
         supplementFacts, warnings, warningsEn, disclaimer, disclaimerEn, seoKeywordsEn, seoDescEn, dosageCalculator, faqs, expiryDate
       }
@@ -3270,6 +3689,54 @@ app.get('/api/categories', async (req, res) => {
   }
 });
 
+app.get('/api/categories/:id', async (req, res) => {
+  try {
+    res.set('Cache-Control', 'public, max-age=300, s-maxage=300, stale-while-revalidate=600');
+    const category = await findEntityByIdOrSlug(prisma.category, req.params.id);
+    if (!category) return res.status(404).json({ error: 'Not found' });
+
+    const page = parsePositiveInt(req.query.page, 1, 100000);
+    const limit = parsePositiveInt(req.query.limit, 24, 100);
+    const skip = (page - 1) * limit;
+    const minPrice = req.query.minPrice ? Number(req.query.minPrice) : undefined;
+    const maxPrice = req.query.maxPrice ? Number(req.query.maxPrice) : undefined;
+    const priceFilter = {};
+    if (Number.isFinite(minPrice)) priceFilter.gte = minPrice;
+    if (Number.isFinite(maxPrice)) priceFilter.lte = maxPrice;
+
+    const where = {
+      categoryId: category.id,
+      ...(req.query.brandId ? { brandId: { in: String(req.query.brandId).split(',') } } : {}),
+      ...(Object.keys(priceFilter).length > 0 ? { price: priceFilter } : {})
+    };
+
+    // Imports can share a timestamp. Use a stable tie-breaker across catalog pages.
+    let orderBy = [{ createdAt: 'desc' }, { id: 'desc' }];
+    if (req.query.sortBy === 'price-asc') orderBy = [{ price: 'asc' }, { id: 'desc' }];
+    if (req.query.sortBy === 'price-desc') orderBy = [{ price: 'desc' }, { id: 'desc' }];
+
+    const [products, totalFiltered, totalCategoryCount, maxPriceAggregate] = await Promise.all([
+      prisma.product.findMany({ where, skip, take: limit, orderBy, select: PRODUCT_CARD_SELECT }),
+      prisma.product.count({ where }),
+      prisma.product.count({ where: { categoryId: category.id } }),
+      prisma.product.aggregate({ where: { categoryId: category.id }, _max: { price: true } })
+    ]);
+
+    const { excludes } = await getProductArtwork();
+    res.json({
+      ...category,
+      count: totalCategoryCount,
+      products: products.map(p => hideProductArtwork(p, excludes)),
+      totalProducts: totalFiltered,
+      page,
+      limit,
+      maxPrice: maxPriceAggregate?._max?.price || 5000
+    });
+  } catch (error) {
+    sendSafeError(res, error);
+  }
+});
+
 app.post('/api/categories', adminAuthenticate, async (req, res) => {
   const { name, nameEn, image, href, seoTitle, seoDesc, seoKeywords } = req.body;
   try {
@@ -3327,6 +3794,7 @@ app.delete('/api/categories/:id', adminAuthenticate, async (req, res) => {
 // ── Offers Routes ─────────────────────────────────────────────
 app.get('/api/offers', async (req, res) => {
   try {
+    res.set('Cache-Control', 'public, max-age=120, s-maxage=300, stale-while-revalidate=600');
     const offers = await prisma.offer.findMany();
     res.json(offers);
   } catch (error) {
@@ -3477,6 +3945,7 @@ app.delete('/api/medical-tips/:id', adminAuthenticate, async (req, res) => {
 // ── Hero Section Routes ─────────────────────────────────────────
 app.get('/api/hero', async (req, res) => {
   try {
+    res.set('Cache-Control', 'public, max-age=120, s-maxage=300, stale-while-revalidate=600');
     let hero = await prisma.hero.findUnique({ where: { id: 'hero-section' } });
     if (!hero) {
       hero = await prisma.hero.create({ data: { id: 'hero-section' } });
@@ -3665,8 +4134,8 @@ app.post('/api/orders', ordersLimiter, optionalAuthenticate, async (req, res) =>
         try {
           const options = JSON.parse(product.sizeOptions);
           const selected = Array.isArray(options) ? options.find(option => String(option.size) === item.size) : null;
-          if (selected && Number.isFinite(Number(selected.price))) {
-            unitPrice = Number(selected.price);
+          if (selected) {
+            unitPrice = optionalSizePrice(selected.price, unitPrice);
             title = `${product.title} (${selected.size})`;
           }
         } catch (e) {}

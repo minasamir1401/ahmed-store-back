@@ -84,7 +84,7 @@ function extractFramedStem(source) {
   if (typeof source !== 'string') return null;
   const trimmed = source.trim();
   if (!trimmed) return null;
-  const directMatch = trimmed.match(/^\/uploads\/product-frames\/(v[23]-[a-f0-9]{64})\.jpg$/);
+  const directMatch = trimmed.match(/^\/uploads\/product-frames\/(v[2-9]-[a-f0-9]{64})\.jpg$/);
   if (directMatch) return directMatch[1];
   try {
     const site = 'https://the-vitahub.com';
@@ -100,7 +100,7 @@ function extractFramedStem(source) {
       .filter(Boolean)
       .map(value => new URL(value, site).hostname);
     if (!ownHosts.includes(url.hostname)) return null;
-    const pathMatch = url.pathname.match(/^\/uploads\/product-frames\/(v[23]-[a-f0-9]{64})\.jpg$/);
+    const pathMatch = url.pathname.match(/^\/uploads\/product-frames\/(v[2-9]-[a-f0-9]{64})\.jpg$/);
     return pathMatch ? pathMatch[1] : null;
   } catch {
     return null;

@@ -2,12 +2,14 @@ const { slugify, getProductUrlParam } = require('../utils/slug');
 const { CATALOG_IMAGE_FORMAT } = require('../utils/catalogImageFormat');
 
 let cachedXml = null;
+let cachedGoogleXml = null;
 let cachedCsv = null;
 let lastCacheTime = 0;
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 function invalidateCatalogCache() {
   cachedXml = null;
+  cachedGoogleXml = null;
   cachedCsv = null;
   lastCacheTime = 0;
 }
@@ -65,6 +67,40 @@ async function getFeedProducts(prisma) {
   });
 }
 
+function extractIdentifiersFromSpecs(specifications) {
+  let gtin = '';
+  let mpn = '';
+  if (!specifications) return { gtin, mpn };
+  const inspectEntry = (key, val) => {
+    const k = String(key || '').toLowerCase();
+    const v = String(val || '').trim();
+    if (!v) return;
+    if (!gtin && /(gtin|ean|upc|barcode|باركود)/.test(k) && /^\d{8,14}$/.test(v)) {
+      gtin = v;
+    }
+    if (!mpn && /(mpn|sku|part.?number|model)/.test(k) && v.length <= 70) {
+      mpn = v;
+    }
+  };
+  try {
+    const parsed = typeof specifications === 'string' ? JSON.parse(specifications) : specifications;
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        if (entry && typeof entry === 'object') {
+          inspectEntry(entry.label || entry.key || entry.name, entry.value);
+        }
+      }
+    } else if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed)) {
+        inspectEntry(k, v);
+      }
+    }
+  } catch {
+    // Plain-text specifications are ignored for strict identifier extraction.
+  }
+  return { gtin, mpn };
+}
+
 function buildProductFeedItem(product, siteUrl) {
   const param = getProductUrlParam(product);
   const link = `${siteUrl}/product/${param}`.replace(/ /g, '%20');
@@ -85,8 +121,9 @@ function buildProductFeedItem(product, siteUrl) {
     5000
   );
 
-  const brandName = product.brand?.name ? `The VitaHub - ${product.brand.name}` : 'The VitaHub';
+  const brandName = product.brand?.name?.trim() || 'The VitaHub';
   const categoryName = product.category?.name || 'مكملات غذائية';
+  const { gtin, mpn } = extractIdentifiersFromSpecs(product.specifications);
 
   const currentPrice = Number(product.price) || 0;
   const oldPrice = Number(product.oldPrice) || 0;
@@ -98,11 +135,14 @@ function buildProductFeedItem(product, siteUrl) {
   return {
     id: product.id,
     title,
+    googleTitle: rawTitle,
     description: rawDesc,
     link,
     imageLink,
     additionalImages,
     brand: brandName,
+    gtin,
+    mpn: mpn || product.id,
     condition: 'new',
     availability: 'in stock',
     price: basePriceFormatted,
@@ -161,6 +201,55 @@ ${itemsXml}
 </rss>`;
 
   cachedXml = xml;
+  lastCacheTime = now;
+  return xml;
+}
+
+async function generateGoogleMerchantXmlFeed(prisma, siteUrl = 'https://the-vitahub.com') {
+  const now = Date.now();
+  if (cachedGoogleXml && now - lastCacheTime < CACHE_TTL_MS) {
+    return cachedGoogleXml;
+  }
+
+  const products = await getFeedProducts(prisma);
+  const cleanSiteUrl = siteUrl.replace(/\/+$/, '');
+
+  const itemsXml = products
+    .map((product) => {
+      const item = buildProductFeedItem(product, cleanSiteUrl);
+      const hasValidIdentifiers = Boolean(item.gtin || (item.mpn && item.mpn !== item.id && item.brand !== 'The VitaHub'));
+
+      return `    <item>
+      <g:id>${escapeXml(item.id)}</g:id>
+      <g:title><![CDATA[${escapeCdata(item.googleTitle)}]]></g:title>
+      <g:description><![CDATA[${escapeCdata(item.description)}]]></g:description>
+      <g:link>${escapeXml(item.link)}</g:link>
+      <g:image_link>${escapeXml(item.imageLink)}</g:image_link>
+      <g:brand><![CDATA[${escapeCdata(item.brand)}]]></g:brand>
+${item.gtin ? `      <g:gtin>${escapeXml(item.gtin)}</g:gtin>\n` : ''}      <g:mpn>${escapeXml(item.mpn)}</g:mpn>
+      <g:identifier_exists>${hasValidIdentifiers ? 'true' : 'false'}</g:identifier_exists>
+      <g:condition>${item.condition}</g:condition>
+      <g:availability>in_stock</g:availability>
+      <g:price>${item.price}</g:price>
+${item.salePrice ? `      <g:sale_price>${item.salePrice}</g:sale_price>\n` : ''}      <g:google_product_category><![CDATA[${escapeCdata(item.googleProductCategory)}]]></g:google_product_category>
+      <g:product_type><![CDATA[${escapeCdata(item.productType)}]]></g:product_type>
+      <g:item_group_id>${escapeXml(item.id)}</g:item_group_id>
+    </item>`;
+    })
+    .join('\n');
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:g="http://base.google.com/ns/1.0" version="2.0">
+  <channel>
+    <title>The VitaHub - Google Merchant Center Feed</title>
+    <link>${cleanSiteUrl}</link>
+    <description>Official Google Shopping Product Feed for The VitaHub</description>
+    <lastBuildDate>${new Date().toUTCString()}</lastBuildDate>
+${itemsXml}
+  </channel>
+</rss>`;
+
+  cachedGoogleXml = xml;
   lastCacheTime = now;
   return xml;
 }
@@ -238,6 +327,7 @@ async function getCatalogFeedStats(prisma) {
 
 module.exports = {
   generateFacebookXmlFeed,
+  generateGoogleMerchantXmlFeed,
   generateFacebookCsvFeed,
   getCatalogFeedStats,
   invalidateCatalogCache,

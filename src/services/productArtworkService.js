@@ -73,10 +73,10 @@ async function loadProductArtwork(prisma, { uploadsDir = UPLOADS_DIR, frameDiges
   const sources = [...categories.flatMap(category => localizedImages(category.image)), ...heroImages(hero)];
   const excluded = excludedArtworkKeys(sources);
   for (const hash of LEGACY_BANNER_RENDER_HASHES) {
-    excluded.add(`/uploads/product-frames/v2-${hash}.jpg`);
-    excluded.add(`/uploads/product-frames/v3-${hash}.jpg`);
-    excluded.add(`/uploads/product-frames/v2-${hash}.webp`);
-    excluded.add(`/uploads/product-frames/v3-${hash}.webp`);
+    for (const ver of ['v2', 'v3', 'v4']) {
+      excluded.add(`/uploads/product-frames/${ver}-${hash}.jpg`);
+      excluded.add(`/uploads/product-frames/${ver}-${hash}.webp`);
+    }
   }
   const digest = frameDigest || (defaultFrameDigest ||= createHash('sha256').update(await fs.readFile(FRAME_TEMPLATE)).digest());
   const inputHashes = new Set();
@@ -88,10 +88,10 @@ async function loadProductArtwork(prisma, { uploadsDir = UPLOADS_DIR, frameDiges
       const bytes = await fs.readFile(file);
       const renderedHash = createHash('sha256').update(digest).update(bytes).digest('hex');
       inputHashes.add(createHash('sha256').update(bytes).digest('hex'));
-      excluded.add(`/uploads/product-frames/v2-${renderedHash}.jpg`);
-      excluded.add(`/uploads/product-frames/v3-${renderedHash}.jpg`);
-      excluded.add(`/uploads/product-frames/v2-${renderedHash}.webp`);
-      excluded.add(`/uploads/product-frames/v3-${renderedHash}.webp`);
+      for (const ver of ['v2', 'v3', 'v4']) {
+        excluded.add(`/uploads/product-frames/${ver}-${renderedHash}.jpg`);
+        excluded.add(`/uploads/product-frames/${ver}-${renderedHash}.webp`);
+      }
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }

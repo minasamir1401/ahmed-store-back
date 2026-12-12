@@ -344,6 +344,8 @@ async function restoreFullStoreBackup(prisma, zipBuffer, uploadsDir, currentAdmi
       imageHeight: p.imageHeight ? parseInt(p.imageHeight, 10) : null,
       sizes: p.sizes || null,
       tag: p.tag || null,
+      seoTitle: p.seoTitle || null,
+      seoTitleEn: p.seoTitleEn || null,
       seoKeywords: p.seoKeywords || null,
       seoDesc: p.seoDesc || null,
       categoryId: validCategoryId,
