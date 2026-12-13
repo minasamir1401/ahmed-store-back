@@ -9,6 +9,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
+const { ipKeyGenerator } = rateLimit;
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const sharp = require('sharp');
@@ -66,6 +67,9 @@ const productFrames = createProductFrameService(prisma);
 const imageWebpOptimizer = createImageWebpOptimizationService(prisma);
 const getProductArtwork = createProductArtworkGuard(prisma);
 const metaCapi = createMetaCapiDispatcher();
+if (!metaCapi.isEnabled()) {
+  console.warn('[Meta CAPI] Disabled: set META_ACCESS_TOKEN (or META_CONVERSIONS_API_TOKEN) to enable server-side event forwarding.');
+}
 
 async function hasProductBanner(image, images) {
   const { excludes } = await getProductArtwork();
@@ -508,13 +512,25 @@ if (process.env.NODE_ENV === 'production' && process.env.ENFORCE_HTTPS !== 'fals
   });
 }
 
+const resolveClientIp = (req) => {
+  const raw = (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || '').toString();
+  return raw.split(',')[0].trim().replace(/^::ffff:/i, '');
+};
+
 // CSRF & Origin Verification on state-changing requests
 const csrfProtection = (req, res, next) => {
   const method = req.method.toUpperCase();
   if (['GET', 'HEAD', 'OPTIONS'].includes(method)) return next();
   if (req.path.startsWith('/api/webhook')) return next();
 
-  const origin = req.headers.origin || (req.headers.referer ? new URL(req.headers.referer).origin : null);
+  let origin = req.headers.origin || null;
+  if (!origin && req.headers.referer) {
+    try {
+      origin = new URL(req.headers.referer).origin;
+    } catch {
+      return res.status(403).json({ error: 'CSRF / Origin validation failed' });
+    }
+  }
   if (origin) {
     const origins = allowedOrigins.length > 0 ? allowedOrigins : defaultOrigins;
     const isLocalhost = /^https?:\/\/localhost(:\d+)?$/.test(origin);
@@ -528,11 +544,15 @@ const csrfProtection = (req, res, next) => {
 app.use(csrfProtection);
 
 
+const clientIpKeyGenerator = (req) => ipKeyGenerator(resolveClientIp(req) || '127.0.0.1');
+
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: clientIpKeyGenerator,
+  validate: { xForwardedForHeader: false },
   message: { error: 'محاولات كثيرة، يرجى المحاولة لاحقاً' }
 });
 
@@ -541,6 +561,8 @@ const adminLimiter = rateLimit({
   limit: 100,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: clientIpKeyGenerator,
+  validate: { xForwardedForHeader: false },
   message: { error: 'محاولات كثيرة، يرجى المحاولة لاحقاً' }
 });
 
@@ -549,14 +571,18 @@ const ordersLimiter = rateLimit({
   limit: 10,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: clientIpKeyGenerator,
+  validate: { xForwardedForHeader: false },
   message: { error: 'عدد كبير من الطلبات، يرجى المحاولة لاحقاً' }
 });
 
 const pixelLimiter = rateLimit({
   windowMs: 60 * 1000,
-  limit: 30,
+  limit: 120,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: clientIpKeyGenerator,
+  validate: { xForwardedForHeader: false },
   message: { error: 'Rate limit exceeded' }
 });
 
@@ -2514,7 +2540,7 @@ app.post(['/api/pixel-events', '/api/analytics-events'], pixelLimiter, optionalA
       return res.status(400).json({ error: 'eventName is required' });
     }
 
-    const clientIp = (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || '').toString().split(',')[0].trim();
+    const clientIp = resolveClientIp(req);
     const userAgent = req.headers['user-agent'] || null;
     const cookieMeta = parseMetaCookies(req.headers.cookie);
     const resolvedFbp = (typeof fbp === 'string' && fbp.trim()) || cookieMeta.fbp || null;
@@ -2591,7 +2617,7 @@ app.get('/api/admin/pixel-stats', adminAuthenticate, async (req, res) => {
       const d = new Date();
       d.setDate(d.getDate() - i);
       const dayKey = d.toISOString().substring(0, 10);
-      dayMap.set(dayKey, { date: dayKey, total: 0, PageView: 0, ViewContent: 0, AddToCart: 0, Purchase: 0 });
+      dayMap.set(dayKey, { date: dayKey, total: 0, PageView: 0, ViewContent: 0, AddToCart: 0, InitiateCheckout: 0, Purchase: 0 });
     }
 
     for (const ev of recentEvents) {
@@ -4296,7 +4322,7 @@ ${itemsListText}
     }
 
     // Forward Purchase server-side to Meta CAPI using orderNumber as event_id for browser deduplication
-    const orderClientIp = (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || '').toString().split(',')[0].trim();
+    const orderClientIp = resolveClientIp(req);
     const orderCookies = parseMetaCookies(req.headers.cookie);
     void metaCapi.sendEvent({
       eventName: 'Purchase',

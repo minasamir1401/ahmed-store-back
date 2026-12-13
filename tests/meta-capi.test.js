@@ -28,11 +28,12 @@ test('buildMetaCapiEvent shapes ViewContent and Purchase payloads with deduplica
     eventTime: 1700000000,
     url: 'https://the-vitahub.com/product/test-cmu458hp6003ele01bu27idyu',
     metadata: { id: 'cmu458hp6003ele01bu27idyu', title: 'Nattokinase', price: 1450 },
-    userData: { clientIp: '1.2.3.4', userAgent: 'UA', fbp: 'fb.1.1' },
+    userData: { clientIp: '::ffff:1.2.3.4, 10.0.0.1', userAgent: 'UA', fbp: 'fb.1.1' },
   });
 
   assert.equal(viewEvent.event_name, 'ViewContent');
   assert.equal(viewEvent.event_id, 'evt_123');
+  assert.equal(viewEvent.user_data.client_ip_address, '1.2.3.4');
   assert.deepEqual(viewEvent.custom_data.content_ids, ['cmu458hp6003ele01bu27idyu']);
   assert.equal(viewEvent.custom_data.content_type, 'product');
   assert.equal(viewEvent.custom_data.value, 1450);

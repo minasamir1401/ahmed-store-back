@@ -173,9 +173,14 @@ function extractCustomData(eventName, metadata) {
   return customData;
 }
 
+function normalizeClientIp(rawIp) {
+  const ip = trimString(rawIp).split(',')[0].trim().replace(/^::ffff:/i, '');
+  return ip;
+}
+
 function buildUserData(userData = {}) {
   const out = {};
-  const ip = trimString(userData.clientIp || userData.ip);
+  const ip = normalizeClientIp(userData.clientIp || userData.ip);
   const ua = trimString(userData.userAgent || userData.ua);
   const fbp = trimString(userData.fbp);
   const fbc = trimString(userData.fbc);
