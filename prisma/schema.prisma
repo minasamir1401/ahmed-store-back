@@ -185,12 +185,22 @@ model Order {
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
   items         OrderItem[]
+  paymentProof  OrderPaymentProof?
 
   @@index([createdAt])
   @@index([status])
   @@index([status, createdAt])
   @@index([userId, createdAt])
   @@index([customerPhone])
+}
+
+model OrderPaymentProof {
+  orderId   String   @id
+  order     Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  image     Bytes
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 model OrderItem {

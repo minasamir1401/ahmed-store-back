@@ -46,7 +46,7 @@ function htmlToPlainText(html) {
     .trim();
 }
 
-async function sendViaResend({ apiKey, fromEmail, fromName, to, subject, html, replyTo }) {
+async function sendViaResend({ apiKey, fromEmail, fromName, to, subject, html, replyTo, attachments }) {
   let senderAddress = fromEmail || 'orders@the-vitahub.com';
   const isFreeWebmail = /@(gmail|yahoo|hotmail|outlook|live|icloud)\.com$/i.test(senderAddress);
   if (isFreeWebmail) {
@@ -68,7 +68,8 @@ async function sendViaResend({ apiKey, fromEmail, fromName, to, subject, html, r
       reply_to: replyToAddress,
       subject,
       text: plainText,
-      html
+      html,
+      attachments
     });
 
     if (error) {
@@ -90,7 +91,8 @@ async function sendViaResend({ apiKey, fromEmail, fromName, to, subject, html, r
         from: fallbackFrom,
         to: recipients,
         subject,
-        html
+        html,
+        attachments
       });
       if (!error && data) {
         return { ...data, provider: 'resend_sandbox' };
@@ -101,7 +103,7 @@ async function sendViaResend({ apiKey, fromEmail, fromName, to, subject, html, r
   }
 }
 
-async function dispatchEmail(prisma, { to, subject, html, settingsOverride = null, context = 'email' }) {
+async function dispatchEmail(prisma, { to, subject, html, settingsOverride = null, attachments }) {
   const settings = await resolveEmailSettings(prisma, settingsOverride || {});
   const {
     resend_api_key: apiKey,
@@ -114,7 +116,7 @@ async function dispatchEmail(prisma, { to, subject, html, settingsOverride = nul
     throw Object.assign(new Error('لم يتم ضبط مفتاح Resend API. يرجى إدخال مفتاح Resend في إعدادات النظام.'), { code: 'EMAIL_CONFIG' });
   }
 
-  return await sendViaResend({ apiKey, fromEmail, fromName, to, subject, html, replyTo: adminEmail });
+  return await sendViaResend({ apiKey, fromEmail, fromName, to, subject, html, replyTo: adminEmail, attachments });
 }
 
 async function sendOrderConfirmationEmail(prisma, order, language = 'ar') {
@@ -353,7 +355,7 @@ async function sendOrderConfirmationEmail(prisma, order, language = 'ar') {
   }
 }
 
-async function sendAdminOrderNotificationEmail(prisma, order) {
+async function sendAdminOrderNotificationEmail(prisma, order, paymentProof = null) {
   try {
     const adminEmail = await getSetting(prisma, 'admin_notification_email', process.env.ADMIN_NOTIFICATION_EMAIL || 'the.vitaminshub@gmail.com');
     if (!adminEmail || !adminEmail.includes('@')) {
@@ -373,6 +375,7 @@ async function sendAdminOrderNotificationEmail(prisma, order) {
 
     const paymentMethodMap = {
       cash: 'الدفع عند الاستلام (COD)',
+      cod: 'الدفع عند الاستلام (COD)',
       instapay: 'إنستاباي (InstaPay)',
       wallet: 'محفظة إلكترونية (فودافون كاش / أورنج / اتصالات)',
       card: 'بطاقة بنكية'
@@ -523,12 +526,16 @@ async function sendAdminOrderNotificationEmail(prisma, order) {
       to: adminEmail,
       subject: emailSubject,
       html: htmlContent,
-      context: 'Admin Notification'
+      attachments: paymentProof ? [{
+        filename: `payment-proof-${order.orderNumber}.webp`,
+        content: paymentProof.toString('base64'),
+        contentType: 'image/webp',
+      }] : undefined,
     });
     console.log(`Admin order notification email sent successfully [${result.provider || 'email'}] to ${adminEmail}`);
     return true;
   } catch (err) {
-    console.error(`Error sending admin order notification email to ${adminEmail}:`, err.message || err);
+    console.error('Error sending admin order notification email:', err.message || err);
     return false;
   }
 }

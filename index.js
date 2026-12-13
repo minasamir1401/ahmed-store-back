@@ -15,6 +15,7 @@ const sharp = require('sharp');
 const { initWhatsApp, logoutWhatsApp, sendWhatsAppMessage, getStatus } = require('./src/services/whatsappService');
 const { notifyGoogleIndexing } = require('./src/services/googleIndexingService');
 const { sendOrderConfirmationEmail, sendAdminOrderNotificationEmail } = require('./src/services/emailService');
+const { MAX_UPLOAD_BYTES, compressPaymentProof, isValidProofDate } = require('./src/services/paymentProof');
 const {
   generateFacebookXmlFeed,
   generateGoogleMerchantXmlFeed,
@@ -4002,13 +4003,42 @@ app.get('/api/orders', adminAuthenticate, async (req, res) => {
         where,
         skip,
         take: limit,
-        include: { items: true },
+        include: { items: true, paymentProof: { select: { createdAt: true } } },
         orderBy: { createdAt: 'desc' }
       }),
       prisma.order.count({ where })
     ]);
     if (!req.query.page && !req.query.limit) return res.json(orders);
     return res.json({ items: orders, total, page, limit });
+  } catch (error) {
+    sendSafeError(res, error);
+  }
+});
+
+app.get('/api/orders/:id/payment-proof', adminAuthenticate, async (req, res) => {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    const proof = await prisma.orderPaymentProof.findUnique({ where: { orderId: req.params.id } });
+    if (!proof) return res.status(404).json({ error: 'صورة إثبات التحويل غير موجودة' });
+    res.type('image/webp').send(Buffer.from(proof.image));
+  } catch (error) {
+    sendSafeError(res, error);
+  }
+});
+
+app.delete('/api/orders/payment-proofs', adminAuthenticate, async (req, res) => {
+  try {
+    const { from, to } = req.body || {};
+    if (!isValidProofDate(from) || !isValidProofDate(to) || from > to) {
+      return res.status(400).json({ error: 'اختر نطاق تاريخ صالح لحذف الصور' });
+    }
+    // Prisma stores these timestamps in UTC. Both calendar dates are inclusive in Cairo.
+    const count = await prisma.$executeRaw`
+      DELETE FROM "OrderPaymentProof"
+      WHERE "createdAt" >= ((${from}::date::timestamp AT TIME ZONE 'Africa/Cairo') AT TIME ZONE 'UTC')
+        AND "createdAt" < (((${to}::date + 1)::timestamp AT TIME ZONE 'Africa/Cairo') AT TIME ZONE 'UTC')
+    `;
+    res.json({ count });
   } catch (error) {
     sendSafeError(res, error);
   }
@@ -4089,15 +4119,46 @@ app.get(['/api/orders/track/:orderNumber', '/api/orders/lookup/:orderNumber'], a
   }
 });
 
-app.post('/api/orders', ordersLimiter, optionalAuthenticate, async (req, res) => {
+const receivePaymentProof = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 1, fieldSize: 256 * 1024 },
+}).single('paymentProof');
+
+function readOrderUpload(req, res, next) {
+  if (!req.is('multipart/form-data')) return next();
+  receivePaymentProof(req, res, error => {
+    if (error) {
+      const tooLarge = error.code === 'LIMIT_FILE_SIZE';
+      return res.status(tooLarge ? 413 : 400).json({
+        error: tooLarge ? 'حجم صورة إثبات التحويل يجب ألا يتجاوز 8 ميجابايت' : 'تعذر قراءة صورة إثبات التحويل',
+      });
+    }
+    try {
+      req.body = JSON.parse(req.body.order);
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) throw new Error();
+    } catch {
+      return res.status(400).json({ error: 'بيانات الطلب غير صالحة' });
+    }
+    next();
+  });
+}
+
+app.post('/api/orders', ordersLimiter, optionalAuthenticate, readOrderUpload, async (req, res) => {
   const { 
     customerName, customerEmail, customerPhone, governorate, district, 
     address, building, floor, apartment, notes, paymentMethod, items,
     language
-  } = req.body;
+  } = req.body || {};
   const orderLanguage = language === 'en' ? 'en' : 'ar';
   
   try {
+    if (!['cod', 'instapay', 'wallet'].includes(paymentMethod)) {
+      return res.status(400).json({ error: 'اختر طريقة دفع صالحة' });
+    }
+    if (paymentMethod !== 'cod' && !req.file) {
+      return res.status(400).json({ error: 'ارفع صورة إثبات التحويل لإتمام الطلب' });
+    }
+    const paymentProof = paymentMethod === 'cod' ? null : await compressPaymentProof(req.file.buffer);
     if (!Array.isArray(items) || items.length === 0 || items.length > 50) return res.status(400).json({ error: 'سلة المنتجات غير صالحة' });
     const cleanCustomerName = normalizeString(customerName, 120);
     const cleanCustomerPhone = normalizeString(customerPhone, 80);
@@ -4163,7 +4224,8 @@ app.post('/api/orders', ordersLimiter, optionalAuthenticate, async (req, res) =>
         floor: normalizeString(floor, 50) || null,
         apartment: normalizeString(apartment, 50) || null,
         notes: normalizeString(notes, 500) || null,
-        paymentMethod: ['cod', 'instapay'].includes(paymentMethod) ? paymentMethod : 'instapay',
+        paymentMethod,
+        ...(paymentProof ? { paymentProof: { create: { image: paymentProof } } } : {}),
         total: calculatedTotal,
         shippingFee,
         userId: req.user?.id || null,
@@ -4226,7 +4288,7 @@ ${itemsListText}
     sendWhatsAppMessage(order.customerPhone, orderMessage);
 
     // Send admin notification email immediately for every order
-    sendAdminOrderNotificationEmail(prisma, order);
+    sendAdminOrderNotificationEmail(prisma, order, paymentProof);
 
     // Send order confirmation email asynchronously if customer email is provided
     if (order.customerEmail) {
