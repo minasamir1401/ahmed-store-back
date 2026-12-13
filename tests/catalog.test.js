@@ -115,6 +115,38 @@ test('XML and CSV emit only the primary product image without gallery duplicates
   invalidateCatalogCache();
 });
 
+test('a CSV refresh cannot extend an expired XML image revision', async (t) => {
+  invalidateCatalogCache();
+  t.after(invalidateCatalogCache);
+  const start = Date.parse('2026-12-13T09:00:00Z');
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const product = { id: 'nac', title: 'NAC', price: 100, updatedAt: new Date(start) };
+  const prisma = { product: { findMany: async () => [product] } };
+  assert.ok((await generateFacebookXmlFeed(prisma)).includes('v=' + start));
+  now += 9 * 60 * 1000;
+  product.updatedAt = new Date(now);
+  await generateFacebookCsvFeed(prisma);
+  now += 2 * 60 * 1000;
+  const xml = await generateFacebookXmlFeed(prisma);
+  assert.ok(xml.includes('v=' + product.updatedAt.getTime()));
+});
+
+test('a pending feed read cannot restore stale images after invalidation', async (t) => {
+  invalidateCatalogCache();
+  t.after(invalidateCatalogCache);
+  let finishRead;
+  const pending = new Promise(resolve => { finishRead = resolve; });
+  const oldFeed = generateFacebookXmlFeed({ product: { findMany: () => pending } });
+  invalidateCatalogCache();
+  const product = { id: 'nac', title: 'NAC', price: 100, updatedAt: new Date(2000) };
+  const prisma = { product: { findMany: async () => [product] } };
+  await generateFacebookXmlFeed(prisma);
+  finishRead([{ ...product, updatedAt: new Date(1000) }]);
+  await oldFeed;
+  assert.ok((await generateFacebookXmlFeed(prisma)).includes('v=2000'));
+});
+
 test('gallery parser preserves commas inside JSON-encoded image URLs', () => {
   const { parseProductImages } = require('../src/utils/productImages');
   const url = 'https://images.example/f_auto,q_auto/product.jpg';

@@ -1,19 +1,14 @@
 const { slugify, getProductUrlParam } = require('../utils/slug');
 const { CATALOG_IMAGE_FORMAT } = require('../utils/catalogImageFormat');
 
-let cachedXml = null;
-let cachedGoogleXml = null;
-let cachedCsv = null;
-let lastCacheTime = 0;
+let feedCache = {};
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 // Give Meta a new image URL even for products that have not been edited.
 const META_IMAGE_REVISION = '2';
 
 function invalidateCatalogCache() {
-  cachedXml = null;
-  cachedGoogleXml = null;
-  cachedCsv = null;
-  lastCacheTime = 0;
+  // In-flight reads may finish after a product edit. Discard their cache too.
+  feedCache = {};
 }
 
 function cleanText(text, maxLength = 5000) {
@@ -157,8 +152,10 @@ function buildProductFeedItem(product, siteUrl, { forMeta = false } = {}) {
 
 async function generateFacebookXmlFeed(prisma, siteUrl = 'https://the-vitahub.com') {
   const now = Date.now();
-  if (cachedXml && now - lastCacheTime < CACHE_TTL_MS) {
-    return cachedXml;
+  const cache = feedCache;
+  const entry = cache.facebookXml;
+  if (entry && entry.siteUrl === siteUrl && now - entry.createdAt < CACHE_TTL_MS) {
+    return entry.body;
   }
 
   const products = await getFeedProducts(prisma);
@@ -202,15 +199,16 @@ ${itemsXml}
   </channel>
 </rss>`;
 
-  cachedXml = xml;
-  lastCacheTime = now;
+  cache.facebookXml = { body: xml, createdAt: now, siteUrl };
   return xml;
 }
 
 async function generateGoogleMerchantXmlFeed(prisma, siteUrl = 'https://the-vitahub.com') {
   const now = Date.now();
-  if (cachedGoogleXml && now - lastCacheTime < CACHE_TTL_MS) {
-    return cachedGoogleXml;
+  const cache = feedCache;
+  const entry = cache.googleXml;
+  if (entry && entry.siteUrl === siteUrl && now - entry.createdAt < CACHE_TTL_MS) {
+    return entry.body;
   }
 
   const products = await getFeedProducts(prisma);
@@ -251,8 +249,7 @@ ${itemsXml}
   </channel>
 </rss>`;
 
-  cachedGoogleXml = xml;
-  lastCacheTime = now;
+  cache.googleXml = { body: xml, createdAt: now, siteUrl };
   return xml;
 }
 
@@ -264,8 +261,10 @@ function escapeCsvField(field) {
 
 async function generateFacebookCsvFeed(prisma, siteUrl = 'https://the-vitahub.com') {
   const now = Date.now();
-  if (cachedCsv && now - lastCacheTime < CACHE_TTL_MS) {
-    return cachedCsv;
+  const cache = feedCache;
+  const entry = cache.facebookCsv;
+  if (entry && entry.siteUrl === siteUrl && now - entry.createdAt < CACHE_TTL_MS) {
+    return entry.body;
   }
 
   const products = await getFeedProducts(prisma);
@@ -311,8 +310,7 @@ async function generateFacebookCsvFeed(prisma, siteUrl = 'https://the-vitahub.co
   });
 
   const csv = [headers.join(','), ...rows].join('\n');
-  cachedCsv = csv;
-  lastCacheTime = now;
+  cache.facebookCsv = { body: csv, createdAt: now, siteUrl };
   return csv;
 }
 
@@ -322,8 +320,10 @@ async function getCatalogFeedStats(prisma) {
     storeName: 'The VitaHub',
     totalProducts: count,
     feedFormats: ['xml', 'csv'],
-    cacheActive: Boolean(cachedXml),
-    lastCacheAgeSeconds: lastCacheTime ? Math.round((Date.now() - lastCacheTime) / 1000) : 0,
+    cacheActive: Boolean(feedCache.facebookXml),
+    lastCacheAgeSeconds: feedCache.facebookXml
+      ? Math.round((Date.now() - feedCache.facebookXml.createdAt) / 1000)
+      : 0,
   };
 }
 

@@ -3190,7 +3190,7 @@ app.get('/api/catalog/facebook-feed.xml', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=1800, s-maxage=3600');
+    res.setHeader('Cache-Control', 'no-store');
     res.send(xml);
   } catch (error) {
     console.error('Error generating facebook-feed.xml:', error);
@@ -3205,7 +3205,7 @@ app.get('/api/catalog/feed.xml', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=1800, s-maxage=3600');
+    res.setHeader('Cache-Control', 'no-store');
     res.send(xml);
   } catch (error) {
     sendSafeError(res, error);
@@ -3235,7 +3235,7 @@ app.get('/api/catalog/facebook-feed.csv', async (req, res) => {
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'inline; filename="the-vitahub-facebook-catalog.csv"');
-    res.setHeader('Cache-Control', 'public, max-age=1800, s-maxage=3600');
+    res.setHeader('Cache-Control', 'no-store');
     res.send(csv);
   } catch (error) {
     console.error('Error generating facebook-feed.csv:', error);
