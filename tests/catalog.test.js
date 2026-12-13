@@ -28,7 +28,7 @@ test('catalog XML feed outputs clean entity-escaped URLs and IDs without CDATA w
   // Verify IDs and URLs are direct XML elements, not wrapped in CDATA
   assert.match(xml, /<g:id>prod_123<\/g:id>/);
   assert.match(xml, /<g:link>https:\/\/the-vitahub\.com\/product\/.*prod_123<\/g:link>/);
-  assert.match(xml, /<g:image_link>https:\/\/the-vitahub\.com\/api\/catalog\/image\/prod_123\.jpg\?format=square-v2<\/g:image_link>/);
+  assert.match(xml, /<g:image_link>https:\/\/the-vitahub\.com\/api\/catalog\/image\/prod_123\.jpg\?format=square-v2&amp;meta_image_rev=2<\/g:image_link>/);
   assert.doesNotMatch(xml, /<g:additional_image_link>/);
   assert.match(xml, /<g:item_group_id>prod_123<\/g:item_group_id>/);
 
@@ -107,10 +107,10 @@ test('XML and CSV emit only the primary product image without gallery duplicates
   const prisma = { product: { findMany: async () => [product] } };
   const xml = await generateFacebookXmlFeed(prisma);
   const csv = await generateFacebookCsvFeed(prisma);
-  assert.ok(xml.includes('<g:image_link>https://the-vitahub.com/api/catalog/image/legacy.jpg?format=square-v2</g:image_link>'));
+  assert.ok(xml.includes('<g:image_link>https://the-vitahub.com/api/catalog/image/legacy.jpg?format=square-v2&amp;meta_image_rev=2</g:image_link>'));
   assert.ok(!xml.includes('<g:additional_image_link>'));
   assert.ok(!xml.includes('/gallery/'));
-  assert.ok(csv.includes('https://the-vitahub.com/api/catalog/image/legacy.jpg?format=square-v2'));
+  assert.ok(csv.includes('https://the-vitahub.com/api/catalog/image/legacy.jpg?format=square-v2&meta_image_rev=2"'));
   assert.ok(!csv.includes('/gallery/'));
   invalidateCatalogCache();
 });
@@ -128,7 +128,7 @@ test('feed image revisions change when a saved product is updated without changi
   const xml = await generateFacebookXmlFeed({ product: { findMany: async () => [product] } });
   const revision = product.updatedAt.getTime();
   assert.ok(xml.includes(`<g:id>versioned</g:id>`));
-  assert.ok(xml.includes(`/api/catalog/image/versioned.jpg?format=square-v2&amp;v=${revision}</g:image_link>`));
+  assert.ok(xml.includes(`/api/catalog/image/versioned.jpg?format=square-v2&amp;v=${revision}&amp;meta_image_rev=2</g:image_link>`));
   assert.ok(!xml.includes(`<g:additional_image_link>`));
   invalidateCatalogCache();
 });
@@ -149,6 +149,7 @@ test('Google Merchant XML feed emits clean manufacturer brand, gtin/mpn from spe
     brand: { name: 'NOW Foods', nameEn: 'NOW Foods' },
   };
   const xml = await generateGoogleMerchantXmlFeed({ product: { findMany: async () => [product] } }, 'https://the-vitahub.com');
+  assert.doesNotMatch(xml, /meta_image_rev/);
   assert.match(xml, /<g:brand><!\[CDATA\[NOW Foods\]\]><\/g:brand>/);
   assert.doesNotMatch(xml, /The VitaHub - NOW Foods/);
   assert.match(xml, /<g:gtin>733739003737<\/g:gtin>/);

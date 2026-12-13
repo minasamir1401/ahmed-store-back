@@ -6,6 +6,8 @@ let cachedGoogleXml = null;
 let cachedCsv = null;
 let lastCacheTime = 0;
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+// Give Meta a new image URL even for products that have not been edited.
+const META_IMAGE_REVISION = '2';
 
 function invalidateCatalogCache() {
   cachedXml = null;
@@ -101,15 +103,15 @@ function extractIdentifiersFromSpecs(specifications) {
   return { gtin, mpn };
 }
 
-function buildProductFeedItem(product, siteUrl) {
+function buildProductFeedItem(product, siteUrl, { forMeta = false } = {}) {
   const param = getProductUrlParam(product);
   const link = `${siteUrl}/product/${param}`.replace(/ /g, '%20');
   
-  // Version the processing format separately from product edits so Meta refetches
-  // corrected photos even when the product record itself has not changed.
   const updatedAt = new Date(product.updatedAt).getTime();
-  const withVersion = url => `${url}?format=${CATALOG_IMAGE_FORMAT}${Number.isFinite(updatedAt) ? `&v=${updatedAt}` : ''}`;
-  const imageLink = withVersion(`${siteUrl}/api/catalog/image/${product.id}.jpg`);
+  const imageParams = new URLSearchParams({ format: CATALOG_IMAGE_FORMAT });
+  if (Number.isFinite(updatedAt)) imageParams.set('v', String(updatedAt));
+  if (forMeta) imageParams.set('meta_image_rev', META_IMAGE_REVISION);
+  const imageLink = `${siteUrl}/api/catalog/image/${product.id}.jpg?${imageParams}`;
   // Send only the primary product image so Meta Commerce displays Image 1 consistently.
   const additionalImages = [];
 
@@ -164,7 +166,7 @@ async function generateFacebookXmlFeed(prisma, siteUrl = 'https://the-vitahub.co
 
   const itemsXml = products
     .map((product) => {
-      const item = buildProductFeedItem(product, cleanSiteUrl);
+      const item = buildProductFeedItem(product, cleanSiteUrl, { forMeta: true });
       const additionalTags = (item.additionalImages || [])
         .map((img) => `      <g:additional_image_link>${escapeXml(img)}</g:additional_image_link>`)
         .join('\n');
@@ -288,7 +290,7 @@ async function generateFacebookCsvFeed(prisma, siteUrl = 'https://the-vitahub.co
   ];
 
   const rows = products.map((product) => {
-    const item = buildProductFeedItem(product, cleanSiteUrl);
+    const item = buildProductFeedItem(product, cleanSiteUrl, { forMeta: true });
     return [
       escapeCsvField(item.id),
       escapeCsvField(item.title),
