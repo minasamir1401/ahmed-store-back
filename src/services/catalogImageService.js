@@ -162,10 +162,11 @@ async function serveCatalogProductImage(req, res, prisma, getProductArtwork) {
     }
 
     const excludes = getProductArtwork ? (await getProductArtwork()).excludes : () => false;
+    const primaryImage = parseImages(product.image)[0] || product.image;
     const galleryList = parseImages(product.images);
-    const targetImagePath = galleryIndex === null ? product.image : galleryList[galleryIndex] || product.image;
+    const targetImagePath = galleryIndex === null ? primaryImage : galleryList[galleryIndex] || primaryImage;
     if (excludes(targetImagePath)) return await serveFallback(res);
-    const hasBlockedArtwork = excludes(product.image) || galleryList.some(excludes);
+    const hasBlockedArtwork = excludes(primaryImage) || galleryList.some(excludes);
 
     // Key by source, so replacing a saved image cannot keep serving the old JPEG.
     // Description/price edits keep the same key and preserve cached remote photos.
@@ -203,8 +204,8 @@ async function serveCatalogProductImage(req, res, prisma, getProductArtwork) {
     }
 
     // If main image failed, try first gallery image
-    if (!sourceBuffer && targetImagePath !== product.image && !excludes(product.image)) {
-      sourceBuffer = await getSourceBuffer(product.image);
+    if (!sourceBuffer && targetImagePath !== primaryImage && !excludes(primaryImage)) {
+      sourceBuffer = await getSourceBuffer(primaryImage);
     }
     if (!sourceBuffer && product.images) {
       for (const item of galleryList.filter(source => !excludes(source))) {

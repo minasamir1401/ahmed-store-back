@@ -9,15 +9,21 @@ const {
   generateSeoSuggestionForProduct,
 } = require('./seoAuditorService');
 const {
+  isPlaceholderBrand,
+  normalizeSupplementTypos,
   detectBrandAndOrigin,
+  areBrandsEquivalent,
   checkVariantCompatibility,
   isExcipientFillerStatement,
   inferSupplementDomainCategory,
   isCategoryContradictory,
   isBrandPresentInText,
+  isSupplementDomainRelevant,
   isNutritionOrSupplementText,
   normalizeArabicSupplementToEnglish,
   isTopicalProduct,
+  detectDosageForm,
+  areDosageFormsCompatible,
   validateLabelCandidateCompatibility,
   hasAnimalIngredients,
   fetchPubChemCompoundOverview,
@@ -65,7 +71,7 @@ function extractNihOtherIngredientsText(otheringredients) {
 }
 
 function normalizeForMatch(val) {
-  return cleanText(val)
+  return cleanText(normalizeSupplementTypos(val))
     .toLowerCase()
     .replace(/(\d),(\d)/g, '$1$2')
     .replace(/\b([abcdek])\s*[-–_]\s*(\d{1,2})\b/gi, '$1$2')
@@ -107,13 +113,11 @@ function scoreNihCandidate(hit, expectedBrand, ingredientTokens, expectedNumbers
   let score = 0;
 
   if (expBrandNorm) {
-    const brandStop = new Set(['foods', 'labs', 'nutrition', 'naturals', 'health', 'usa', 'inc', 'co']);
-    const brandWords = expBrandNorm.split(' ').filter((w) => w.length >= 2 && !brandStop.has(w));
-    const candidateBrandWords = brandNorm.split(' ').filter((w) => !brandStop.has(w));
-    if (brandNorm === expBrandNorm) score += 55;
-    else if (brandWords.some((w) => candidateBrandWords.includes(w))) score += 45;
-    else if (brandWords.some((w) => brandNorm.includes(w))) score += 30;
-    else return -100;
+    if (areBrandsEquivalent(expectedBrand, src.brandName || '', titleLower)) {
+      score += brandNorm === expBrandNorm ? 55 : 48;
+    } else {
+      return -100;
+    }
   }
 
   // Reject combination formulas (e.g. D3 + MK-7 / K2) when the user requested a single-ingredient bottle
@@ -160,26 +164,40 @@ function scoreNihCandidate(hit, expectedBrand, ingredientTokens, expectedNumbers
     }
   }
 
-  // Strictly match exact bottle pack count (e.g. reject 100ct / 180ct / 50ct when 60ct is requested)
+  // Strictly match bottle pack count and serving-size math (Total Count % Serving Size === 0)
   if (expectedCounts.length > 0) {
-    const netQuantities = (src.netContents || [])
-      .map((n) => String(n.quantity || '').replace(/[^\d]/g, ''))
+    const expNums = expectedCounts.map((c) => Number(String(c).replace(/[^\d]/g, ''))).filter((n) => n >= 10 && n <= 1000);
+    const fullCountMatches = (fullNorm.match(/\b(\d{2,4})\s*(?:veg\s*(?:caps?|capsules?)|vcaps?|capsules?|caps?|softgels?|tablets?|tabs?|gumm(?:y|ies))\b/gi) || [])
+      .map((m) => String((m.match(/\d+/) || [''])[0]))
       .filter(Boolean);
+    const netQuantities = [
+      ...(src.netContents || []).map((n) => String(n.quantity || '').replace(/[^\d]/g, '')),
+      ...fullCountMatches,
+    ].filter(Boolean);
     const countMatched = expectedCounts.some((c) => hasWholeWord(netText, c) || netQuantities.includes(c));
     if (countMatched) {
       score += 55;
     } else if (netQuantities.length > 0 || netText) {
       return -100;
     }
+
+    const servingAmt = Number(src.servingSizes?.[0]?.minQuantity || src.servingSizes?.[0]?.quantity || 0);
+    const servingsNum = Number(String(src.servingsPerContainer || '').match(/\d+/)?.[0] || 0);
+    if (expNums.length > 0 && servingAmt >= 1 && Number.isInteger(servingAmt)) {
+      if (!expNums.some((exp) => exp % servingAmt === 0)) return -100;
+      if (servingsNum >= 5 && !expNums.some((exp) => exp === servingsNum * servingAmt)) return -100;
+    }
   }
 
-  // Match physical dosage form (e.g., Softgel vs Chewable/Liquid/Powder)
+  // Strictly match dosage form (never mix capsules/vegcaps with tablets or softgels)
   if (expectedForm && expectedForm !== 'other') {
-    const combinedTarget = `${fullNorm} ${netText} ${stateNorm}`;
-    if (expectedForm === 'softgel' && /softgel/.test(combinedTarget)) score += 25;
-    else if (expectedForm === 'capsule' && /cap|vegcap/.test(combinedTarget)) score += 20;
-    else if (expectedForm === 'tablet' && /tablet|chewable/.test(combinedTarget)) score += 20;
-    else if (/chewable|powder|liquid|gumm/.test(fullNorm) && !new RegExp(expectedForm).test(fullNorm)) score -= 45;
+    const candForm = detectDosageForm(`${stateNorm} ${fullNorm} ${netText} ${src.servingSizes?.[0]?.unit || ''}`);
+    if (!areDosageFormsCompatible(expectedForm, candForm, false)) {
+      return -100;
+    }
+    if (candForm === expectedForm) {
+      score += expectedForm === 'softgel' ? 25 : 20;
+    }
   }
 
   if (src.offMarket === 0) score += 8;
@@ -187,13 +205,14 @@ function scoreNihCandidate(hit, expectedBrand, ingredientTokens, expectedNumbers
 }
 
 async function fetchNihSupplementLabel(queryEn, brandName, strengths, packCounts = [], form = 'other', targetBrandMeta = null, barcode = '') {
-  const brandMeta = targetBrandMeta || detectBrandAndOrigin(brandName, queryEn, queryEn);
-  const effectiveBrand = cleanText(brandName || brandMeta.detectedBrand);
+  const safeInputBrand = isPlaceholderBrand(brandName) ? '' : cleanText(brandName);
+  const cleanQuery = normalizeSupplementTypos(cleanText(queryEn));
+  const brandMeta = targetBrandMeta || detectBrandAndOrigin(safeInputBrand, cleanQuery, cleanQuery);
+  const effectiveBrand = cleanText(safeInputBrand || brandMeta.detectedBrand);
   // Skip US NIH DSLD for topical products, unbranded SKUs, and Egyptian/non-US regional producers
-  if ((!effectiveBrand && !barcode) || isTopicalProduct(queryEn) || brandMeta.isEgyptianBrand || (brandMeta.countryCode && brandMeta.countryCode !== 'US')) {
+  if ((!effectiveBrand && !barcode) || isTopicalProduct(cleanQuery) || brandMeta.isEgyptianBrand || (brandMeta.countryCode && brandMeta.countryCode !== 'US')) {
     return null;
   }
-  const cleanQuery = cleanText(queryEn);
   if (!cleanQuery || cleanQuery.length < 3) return null;
 
   const expectedNumbers = Array.from(
@@ -210,7 +229,7 @@ async function fetchNihSupplementLabel(queryEn, brandName, strengths, packCounts
         .filter(Boolean)
     )
   );
-  const brandWords = normalizeForMatch(brandName || '').split(' ').filter((w) => w.length >= 2);
+  const brandWords = normalizeForMatch(effectiveBrand).split(' ').filter((w) => w.length >= 2);
   const ingredientTokens = stripUnitTokensEn(cleanQuery)
     .split(' ')
     .filter((w) => (w.length >= 3 || /^[a-z]\d?$/i.test(w)) && !brandWords.includes(w) && !/^\d+$/.test(w))
@@ -221,11 +240,11 @@ async function fetchNihSupplementLabel(queryEn, brandName, strengths, packCounts
   const brandQueryRoot = cleanText(ingredientTokens.slice(0, 2).join(' ').replace(/\b([abcdek])\d{1,2}\b/gi, '$1')) || cleanQuery;
 
   const urls = [`https://api.ods.od.nih.gov/dsld/v9/search-filter?q=${encodeURIComponent(barcode || searchQuery)}&size=${barcode ? 10 : 25}`];
-  if (brandName && !barcode) {
-    const shortBrand = cleanText(brandName).split(/\s+/)[0];
-    if (shortBrand.length >= 2) {
+  if (effectiveBrand && !barcode) {
+    const queryBrand = cleanText(brandMeta.detectedBrand || effectiveBrand);
+    if (queryBrand.length >= 2) {
       urls.push(
-        `https://api.ods.od.nih.gov/dsld/v9/search-filter?q=${encodeURIComponent(brandQueryRoot)}&brand=${encodeURIComponent(shortBrand)}&size=50`
+        `https://api.ods.od.nih.gov/dsld/v9/search-filter?q=${encodeURIComponent(brandQueryRoot)}&brand=${encodeURIComponent(queryBrand)}&size=50`
       );
     }
   }
@@ -252,10 +271,10 @@ async function fetchNihSupplementLabel(queryEn, brandName, strengths, packCounts
   if (allHits.length === 0) return null;
 
   const queryLower = cleanQuery.toLowerCase();
-  const minThreshold = barcode ? 0 : (brandName ? 45 : 30);
+  const minThreshold = barcode ? 0 : (effectiveBrand ? 45 : 30);
   const rankedHits = allHits.map((hit) => ({
     hit,
-    score: scoreNihCandidate(hit, brandName, ingredientTokens, expectedNumbers, expectedCounts, form, queryLower),
+    score: scoreNihCandidate(hit, effectiveBrand, ingredientTokens, expectedNumbers, expectedCounts, form, queryLower),
   })).filter(({ score }) => score >= minThreshold).sort((a, b) => b.score - a.score);
 
   const labels = await Promise.all(rankedHits.slice(0, 4).map(async ({ hit }) => {
@@ -268,6 +287,10 @@ async function fetchNihSupplementLabel(queryEn, brandName, strengths, packCounts
       const label = await detailRes.json();
       if (!label || !label.id || (barcode && normalizeBarcode(label.upcSku).padStart(14, '0') !== barcode.padStart(14, '0'))) return null;
 
+      const labelServing = label.servingSizes?.[0];
+      const servingAmtStr = labelServing?.minQuantity || labelServing?.quantity
+        ? cleanText(`${labelServing.minQuantity || labelServing.quantity} ${labelServing.unit || ''}`)
+        : null;
       const labelText = [
         label.fullName || '',
         label.physicalState?.langualCodeDescription || '',
@@ -280,10 +303,13 @@ async function fetchNihSupplementLabel(queryEn, brandName, strengths, packCounts
         targetTitle: cleanQuery,
         expectedCounts,
         candidateBrand: label.brandName || '',
+        candidateForm: label.physicalState?.langualCodeDescription || '',
         candidateTitle: label.fullName || '',
         candidateText: labelText,
         candidateNetCounts: (label.netContents || []).map((n) => n.quantity).filter(Boolean),
         candidateServings: label.servingsPerContainer || null,
+        candidateServingSize: servingAmtStr,
+        requireStrictMatch: !barcode,
       });
       return compat.ok ? label : null;
     } catch {
@@ -319,9 +345,8 @@ async function fetchOpenFoodFactsProduct(queryEn, brandName, form = 'other', tar
 
       for (const p of products) {
         if (barcode && normalizeBarcode(p.code).padStart(14, '0') !== barcode.padStart(14, '0')) continue;
-        const candBrandNorm = normalizeForMatch(p.brands || '');
         const textNorm = normalizeForMatch(`${p.product_name || ''} ${p.brands || ''}`);
-        const brandOk = Boolean(candBrandNorm && brandWords.some((w) => candBrandNorm.includes(w)));
+        const brandOk = areBrandsEquivalent(expBrand, p.brands || '', cleanQuery);
         const matchedCount = tokens.filter((t) => textNorm.includes(t)).length;
         if (!brandOk || (tokens.length > 0 && matchedCount < 1)) continue;
 
@@ -334,6 +359,7 @@ async function fetchOpenFoodFactsProduct(queryEn, brandName, form = 'other', tar
           candidateTitle: p.product_name || '',
           candidateText: `${p.ingredients_text || ''} ${p.categories || ''} ${p.quantity || ''}`,
           candidateNetCounts: (String(p.quantity || '').match(/\d{2,4}/g) || []),
+          requireStrictMatch: !barcode,
         });
         if (compat.ok) return p;
       }
@@ -373,7 +399,7 @@ async function fetchWikipediaIntro(query, lang = 'en') {
       if (queryTokens.length > 0 && !queryTokens.some((tok) => resolvedTitleNorm.includes(tok))) continue;
 
       const extract = String(page?.extract || '').replace(/\n{3,}/g, '\n\n').trim();
-      if (!isNutritionOrSupplementText(extract, resolvedTitle)) continue;
+      if (!isNutritionOrSupplementText(extract, resolvedTitle) || !isSupplementDomainRelevant(extract, resolvedTitle)) continue;
 
       return {
         title: cleanText(page?.title || pageTitle),
@@ -505,8 +531,8 @@ async function autofillProductFromOpenSearch({
   settings = null,
   translateFn = null,
 }) {
-  let cleanArTitle = cleanText(title);
-  let cleanEnTitle = cleanText(titleEn);
+  let cleanArTitle = normalizeSupplementTypos(cleanText(title));
+  let cleanEnTitle = normalizeSupplementTypos(cleanText(titleEn));
 
   const hasArabic = (s) => /[\u0600-\u06FF]/.test(s);
   const hasLatin = (s) => /[a-zA-Z]{2,}/.test(s);
@@ -517,7 +543,7 @@ async function autofillProductFromOpenSearch({
       const translated = hasArabic(preNormalized)
         ? await safeTranslate(preNormalized, 'ar', 'en', translateFn)
         : preNormalized;
-      cleanEnTitle = cleanText(translated || preNormalized || cleanArTitle);
+      cleanEnTitle = normalizeSupplementTypos(cleanText(translated || preNormalized || cleanArTitle));
     } else if (hasLatin(cleanArTitle)) {
       cleanEnTitle = cleanArTitle;
     }
@@ -525,11 +551,16 @@ async function autofillProductFromOpenSearch({
 
   if ((!cleanArTitle || !hasArabic(cleanArTitle)) && cleanEnTitle) {
     const translatedAr = await safeTranslate(cleanEnTitle, 'en', 'ar', translateFn);
-    if (translatedAr) cleanArTitle = translatedAr;
+    if (translatedAr) cleanArTitle = normalizeSupplementTypos(translatedAr);
   }
 
-  const brandMeta = detectBrandAndOrigin(brandName, cleanArTitle, cleanEnTitle);
-  const resolvedBrandName = cleanText(brandName || existingProduct?.brand?.name || brandMeta.detectedBrand);
+  const rawBrandInput = cleanText(
+    isPlaceholderBrand(brandName)
+      ? (isPlaceholderBrand(existingProduct?.brand?.name) ? '' : existingProduct?.brand?.name)
+      : brandName
+  );
+  const brandMeta = detectBrandAndOrigin(rawBrandInput, cleanArTitle, cleanEnTitle);
+  const resolvedBrandName = cleanText(rawBrandInput || brandMeta.detectedBrand);
 
   const syntheticProd = {
     ...(existingProduct || {}),
@@ -537,7 +568,9 @@ async function autofillProductFromOpenSearch({
     title: cleanArTitle || cleanEnTitle,
     titleEn: cleanEnTitle || cleanArTitle,
     price: Number(price) || Number(existingProduct?.price) || 0,
-    brand: resolvedBrandName ? { id: existingProduct?.brandId || '', name: resolvedBrandName, nameEn: resolvedBrandName } : existingProduct?.brand || null,
+    brand: resolvedBrandName
+      ? { id: existingProduct?.brandId || '', name: resolvedBrandName, nameEn: resolvedBrandName }
+      : null,
     category: categoryName ? { id: existingProduct?.categoryId || '', name: categoryName, nameEn: categoryName } : existingProduct?.category || null,
   };
 
@@ -775,10 +808,13 @@ async function autofillProductFromOpenSearch({
     });
   }
   const rawServingsNum = nihLabel?.servingsPerContainer ? Number(nihLabel.servingsPerContainer) : 0;
-  // Never output servings exceeding bottle count (prevents 180 servings on a 60-capsule SKU)
-  const servingsCount = rawServingsNum && (!requestedPackCountNum || rawServingsNum <= requestedPackCountNum)
-    ? String(rawServingsNum)
-    : '';
+  const servingAmtNum = Number(servingAmount || 0);
+  const validServingMath = !requestedPackCountNum || !rawServingsNum || (
+    rawServingsNum <= requestedPackCountNum &&
+    (!servingAmtNum || !Number.isInteger(servingAmtNum) || (requestedPackCountNum % servingAmtNum === 0 && rawServingsNum * servingAmtNum === requestedPackCountNum))
+  );
+  // Never output servings exceeding bottle count or failing Total Count / Serving Size math
+  const servingsCount = rawServingsNum && validServingMath ? String(rawServingsNum) : '';
 
   const originCountry = brandMeta.countryAr || '';
   const brandOriginAr = originCountry ? `بلد العلامة التجارية: ${originCountry}` : '';
@@ -797,10 +833,15 @@ async function autofillProductFromOpenSearch({
     })
   );
 
-  if (translatedFacts.length) syntheticProd.supplementFacts = translatedFacts;
+  const factsVerified = Boolean(nihLabel || (catalog.retail && matchesDraft) || (catalog.maker && matchesDraft) || offProduct);
+  if (translatedFacts.length) {
+    syntheticProd.supplementFacts = translatedFacts;
+  } else if (!factsVerified) {
+    delete syntheticProd.supplementFacts;
+  }
   const fullAudit = runCatalogSeoAudit([syntheticProd], 'https://the-vitahub.com');
   const auditItem = fullAudit.results[0] || auditSingleProduct(syntheticProd, { titleCounts: new Map(), seoTitleCounts: new Map(), seoDescCounts: new Map(), descCounts: new Map() }, [], 'https://the-vitahub.com');
-  const seoResult = await generateSeoSuggestionForProduct(syntheticProd, auditItem, cleanAuditSettings);
+  const seoResult = await generateSeoSuggestionForProduct(syntheticProd, auditItem, cleanAuditSettings, { factsVerified });
   for (const source of seoResult.sourcesUsed || []) {
     if (!sourcesUsed.includes(source)) sourcesUsed.push(source);
   }
@@ -1355,7 +1396,7 @@ async function enrichAuditorSuggestion(baseGenerated, product, auditItem, settin
   const autofill = await autofillProductFromOpenSearch({
     title: product.title || '',
     titleEn: product.titleEn || '',
-    brandName: product.brand?.nameEn || product.brand?.name || '',
+    brandName: isPlaceholderBrand(product.brand?.nameEn || product.brand?.name) ? '' : (product.brand?.nameEn || product.brand?.name || ''),
     categoryName: product.category?.name || '',
     price: product.price || 0,
     existingProduct: product,

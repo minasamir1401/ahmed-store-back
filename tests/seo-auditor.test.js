@@ -4,6 +4,7 @@ const {
   extractSupplementAttributes,
   buildProductSearchQueries,
   filterRelevantSearchSuggestions,
+  filterRelevantWebReferences,
   buildSimilarProductsMap,
   auditSingleProduct,
   runCatalogSeoAudit,
@@ -22,8 +23,12 @@ const {
   normalizeBarcode,
 } = require('../src/services/openProductAutofillService');
 const {
+  isPlaceholderBrand,
+  normalizeSupplementTypos,
+  areBrandsEquivalent,
   detectBrandAndOrigin,
   isBrandPresentInText,
+  isSupplementDomainRelevant,
   checkVariantCompatibility,
   isExcipientFillerStatement,
   isNutritionOrSupplementText,
@@ -744,4 +749,282 @@ test('brand deduplication, comparative comma immunity, health-tips linking, and 
     res.suggestion
   );
   assert.ok(manualProjected.score >= 70);
+});
+
+test('edge case 1: Dr. Best Magnesium Glycinate 120 Veg enforces brand alias map, 40-char negation, strict form/count lock, and clean fallback', async (t) => {
+  assert.equal(areBrandsEquivalent('Dr. Best', "Doctor's Best"), true);
+  assert.equal(areBrandsEquivalent('Dr. Best', 'دكتورز بست'), true);
+  assert.equal(areBrandsEquivalent('Dr. Best', 'Dr. Tobias'), false);
+
+  // Negation-aware chemical variant check: "بدون أكسيد" / "without oxide" must NOT incur -18 penalty
+  const drBestClean = {
+    id: 'dr-best-mg-120',
+    title: 'دكتورز بيست مغنيسيوم جلايسينات 105 ملغ، 120 كبسولة نباتية',
+    titleEn: 'Dr. Best Magnesium Glycinate 105mg 120 Veg',
+    desc: 'مغنيسيوم عالي الامتصاص من Doctor\'s Best (دكتورز بست) بصيغة بيسجلايسينات لطيفة على المعدة وبدون أكسيد المغنيسيوم أو مواد مالئة.',
+    descEn: 'High absorption chelated magnesium bisglycinate free of magnesium oxide or unnecessary fillers.',
+    usage: 'تناول كبسولتين يومياً (120 كبسولة تكفي لـ 60 حصة).',
+    ingredients: 'مغنيسيوم بيسجلايسينات (خالي من أكسيد المغنيسيوم).',
+    keyInfo: JSON.stringify({ servingSize: '2 VegCaps', totalServings: '60' }),
+    seoTitle: 'دكتورز بيست مغنيسيوم جلايسينات 120 كبسولة نباتية',
+    seoDesc: 'تسوق دكتورز بيست مغنيسيوم جلايسينات 105 ملغ 120 كبسولة نباتية في مصر من The VitaHub.',
+    seoKeywords: 'دكتورز بيست مغنيسيوم، مغنيسيوم جلايسينات، Dr. Best Magnesium',
+    imageAlt: 'عبوة دكتورز بيست مغنيسيوم جلايسينات 120 كبسولة',
+    brand: { id: 'b-drbest', name: 'Dr. Best', nameEn: "Doctor's Best" },
+    category: { id: 'c-min', name: 'فيتامينات ومعادن' },
+  };
+  const noFalseMismatches = detectProductDataMismatches(drBestClean);
+  assert.equal(noFalseMismatches.length, 0, `Expected 0 mismatches with negation + brand alias, got: ${JSON.stringify(noFalseMismatches)}`);
+
+  // True unnegated oxide inside Glycinate product MUST still be flagged
+  const trueOxideConflict = detectProductDataMismatches({
+    ...drBestClean,
+    ingredients: 'Magnesium Glycinate, Magnesium Oxide 200mg',
+  });
+  assert.ok(trueOxideConflict.some((m) => m.code === 'mismatch_chemical_variant'));
+
+  // Strict NIH DSLD 3-attribute lock rejects Dr. Tobias (wrong brand), 200mg/1 tablet (wrong form), and 60ct (wrong count)
+  const drTobiasHit = {
+    _source: {
+      brandName: 'Dr. Tobias',
+      fullName: 'Magnesium Glycinate 120 VegCaps',
+      offMarket: 0,
+      physicalState: { langualCodeDescription: 'Capsule' },
+      netContents: [{ quantity: 120, unit: 'VegCap', display: '120 VegCaps' }],
+    },
+  };
+  const tablet200Hit = {
+    _source: {
+      brandName: "Doctor's Best",
+      fullName: 'High Absorption Magnesium 200 mg',
+      offMarket: 0,
+      physicalState: { langualCodeDescription: 'Tablet' },
+      netContents: [{ quantity: 120, unit: 'Tablet', display: '120 Tablets' }],
+      servingSizes: [{ minQuantity: 1, unit: 'Tablet' }],
+      servingsPerContainer: '120',
+    },
+  };
+  const count60Hit = {
+    _source: {
+      brandName: "Doctor's Best",
+      fullName: 'Magnesium Glycinate 105 mg',
+      offMarket: 0,
+      physicalState: { langualCodeDescription: 'Capsule' },
+      netContents: [{ quantity: 60, unit: 'VegCap', display: '60 VegCaps' }],
+    },
+  };
+  const titleEnTarget = "doctor's best magnesium glycinate 105mg 120 veg capsules";
+  assert.ok(scoreNihCandidate(drTobiasHit, 'Dr. Best', ['magnesium', 'glycinate'], ['105'], ['120'], 'capsule', titleEnTarget) < 0);
+  assert.ok(scoreNihCandidate(tablet200Hit, 'Dr. Best', ['magnesium', 'glycinate'], ['105'], ['120'], 'capsule', titleEnTarget) < 0);
+  assert.ok(scoreNihCandidate(count60Hit, 'Dr. Best', ['magnesium', 'glycinate'], ['105'], ['120'], 'capsule', titleEnTarget) < 0);
+
+  // Serving math validation: Total Count % Serving Size === 0 and servings * servingSize === count
+  assert.equal(
+    validateLabelCandidateCompatibility({
+      targetForm: 'capsule',
+      targetBrandMeta: detectBrandAndOrigin('Dr. Best'),
+      targetTitle: titleEnTarget,
+      expectedCounts: ['120'],
+      candidateBrand: "Doctor's Best",
+      candidateForm: 'Capsule',
+      candidateTitle: "Doctor's Best Magnesium Glycinate 105mg",
+      candidateNetCounts: [120],
+      candidateServings: 60,
+      candidateServingSize: '2 VegCaps',
+      requireStrictMatch: true,
+    }).ok,
+    true
+  );
+  assert.equal(
+    validateLabelCandidateCompatibility({
+      targetForm: 'capsule',
+      targetBrandMeta: detectBrandAndOrigin('Dr. Best'),
+      targetTitle: titleEnTarget,
+      expectedCounts: ['120'],
+      candidateBrand: "Doctor's Best",
+      candidateForm: 'Capsule',
+      candidateTitle: "Doctor's Best Magnesium Glycinate 105mg",
+      candidateNetCounts: [120],
+      candidateServings: 60,
+      candidateServingSize: '7 Caps',
+      requireStrictMatch: true,
+    }).ok,
+    false
+  );
+
+  // When NIH DSLD returns only conflicting tablet / cross-brand candidates, Meta Description uses clean fallback without unverified mg dosage
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    const u = new URL(input);
+    if (u.hostname === 'api.ods.od.nih.gov' && u.pathname.endsWith('/search-filter')) {
+      return Response.json({
+        hits: [
+          { _id: 'tobias-1', ...drTobiasHit },
+          { _id: 'tablet-200', ...tablet200Hit },
+        ],
+      });
+    }
+    return new Response('', { status: 503 });
+  });
+
+  const fallbackRes = await autofillProductFromOpenSearch({
+    title: drBestClean.title,
+    titleEn: drBestClean.titleEn,
+    brandName: 'Dr. Best',
+    existingProduct: {
+      ...drBestClean,
+      supplementFacts: [{ name_en: 'Magnesium', name_ar: 'مغنيسيوم', amount_en: '200 mg', amount_ar: '200 ملغ' }],
+    },
+    translateFn: async (txt) => txt,
+  });
+  assert.equal(fallbackRes.matchedLabel, null);
+  assert.equal(/الحصة تحتوي على|200\s*mg per serving|200\s*ملغ/i.test(`${fallbackRes.fields.seoDesc} ${fallbackRes.fields.seoDescEn}`), false);
+});
+
+test('edge case 2: Solaray SP-7C 180 Caps (Brand: Other) strips Other, auto-corrects typos, omits من Other, and emits duplicate_warning', async () => {
+  assert.equal(isPlaceholderBrand('Other'), true);
+  assert.equal(normalizeSupplementTypos('Solari SP-7C Chilled Lutemaz'), 'Solaray SP-7C Chelated Lutemax');
+
+  const sp7cOther = {
+    id: 'sp7c-other',
+    title: 'سولاراي SP-7C، 180 كبسولة',
+    titleEn: 'Solari SP-7C 180 Caps',
+    price: 920,
+    image: '/uploads/sp7c-1.webp',
+    categoryId: 'cat-herbs',
+    category: { id: 'cat-herbs', name: 'أعشاب طبيعية' },
+    brandId: 'b-other',
+    brand: { id: 'b-other', name: 'Other', nameEn: 'Other' },
+    ingredients: 'Proprietary Herbal Blend',
+  };
+  const sp7cSolaray = {
+    ...sp7cOther,
+    id: 'sp7c-solaray',
+    title: 'سولاراي SP-7C، 180 كبسولة نباتية',
+    titleEn: 'Solaray SP-7C 180 Capsules',
+    brandId: 'b-solaray',
+    brand: { id: 'b-solaray', name: 'Solaray', nameEn: 'Solaray' },
+  };
+  const unbrandedOther = {
+    id: 'female-other',
+    title: 'فيميل هرمون بالانس 60 كبسولة',
+    titleEn: 'Female Hormone Balance 60 Caps',
+    price: 450,
+    image: '/uploads/female.webp',
+    categoryId: 'cat-women',
+    category: { id: 'cat-women', name: 'صحة المرأة' },
+    brandId: 'b-other',
+    brand: { id: 'b-other', name: 'Other', nameEn: 'Other' },
+  };
+
+  const attrsSp7c = extractSupplementAttributes(sp7cOther);
+  assert.equal(attrsSp7c.brandDisplay, 'Solaray');
+  const qSp7c = buildProductSearchQueries(sp7cOther, attrsSp7c);
+  assert.equal(/\bother\b|\bsolari\b/i.test(`${qSp7c.arTopic} ${qSp7c.enBrandPlusCore} ${qSp7c.enAutocompleteQuery}`), false);
+  assert.ok(/solaray/i.test(qSp7c.enBrandPlusCore));
+
+  // Unbranded "Brand: Other" must NEVER emit "Other ..." queries or "من Other" / "by Other" in templates
+  const attrsUnbranded = extractSupplementAttributes(unbrandedOther);
+  assert.equal(attrsUnbranded.brandDisplay, '');
+  const qUnbranded = buildProductSearchQueries(unbrandedOther, attrsUnbranded);
+  assert.equal(/\bother\b/i.test(`${qUnbranded.arTopic} ${qUnbranded.enBrandPlusCore} ${qUnbranded.arNewsQuery}`), false);
+
+  const auditRes = runCatalogSeoAudit([sp7cOther, sp7cSolaray, unbrandedOther]);
+  const simOther = auditRes.results[0].similarProducts.find((s) => s.id === 'sp7c-solaray');
+  assert.ok(simOther, 'Duplicate Solaray SP-7C across Brand: Other and Solaray should be matched');
+  assert.equal(simOther.tag, 'duplicate_warning');
+  assert.equal(simOther.duplicateWarning, true);
+
+  const noNetSettings = {
+    seo_enable_google_web: false,
+    seo_enable_google_shop: false,
+    seo_enable_ddg: false,
+    seo_enable_yahoo: false,
+    seo_enable_wiki_news: false,
+  };
+  const sugOther = await generateSeoSuggestionForProduct(unbrandedOther, auditRes.results[2], noNetSettings);
+  assert.equal(/(?:من|by|\|)\s*Other\b/i.test(`${sugOther.suggestion.seoTitle} ${sugOther.suggestion.seoDesc} ${sugOther.suggestion.seoDescEn} ${sugOther.suggestion.desc}`), false);
+
+  const sugSp7c = await generateSeoSuggestionForProduct(sp7cOther, auditRes.results[0], noNetSettings);
+  assert.ok(sugSp7c.internalLinks.some((lnk) => lnk.type === 'duplicate_warning' && lnk.url.includes('sp7c-solaray')));
+});
+
+test('edge case 3: Bluebonnet Chelated Multiminerals 120 Caps filters scraper noise, enforces GMP-in-Egypt audit, and normalizes Chilled typo', async (t) => {
+  const product = {
+    id: 'bluebonnet-120',
+    title: 'بلو بونيت معادن متعددة مخلبة 120 كبسولة',
+    titleEn: 'Bluebonnet Chilled Multiminerals 120 Caps',
+    price: 890,
+    image: '/uploads/bluebonnet.webp',
+    categoryId: 'cat-minerals',
+    category: { id: 'cat-minerals', name: 'فيتامينات ومعادن' },
+    brandId: 'b-blue',
+    brand: { id: 'b-blue', name: 'Blue Bonnet', nameEn: 'Bluebonnet' },
+    seoTitle: 'بلو بونيت معادن متعددة مخلبة 120 كبسولة',
+    seoDesc: 'تسوق بلو بونيت معادن متعددة مخلبة 120 كبسولة في مصر من The VitaHub لدعم التغذية اليومية والمعادن.',
+    seoKeywords: 'بلو بونيت، معادن متعددة، Bluebonnet Multiminerals',
+    imageAlt: 'عبوة بلو بونيت معادن متعددة مخلبة 120 كبسولة',
+    desc: 'مكمل غذائي بلو بونيت معادن متعددة مخلبة 120 كبسولة يدعم صحة العظام والمعادن الأساسية في الجسم بجودة عالية وصُنع وفق معايير GMP في مصر مع تغليف محكم وشحن سريع لضمان ثبات الفعالية التغذوية اليومية للبالغين تحت إشراف المختصين وعناية فائقة بالتفاصيل الموثوقة.',
+  };
+
+  const attrs = extractSupplementAttributes(product);
+  const queries = buildProductSearchQueries(product, attrs);
+  assert.equal(queries.enBrandPlusCore.toLowerCase().includes('chelated'), true);
+  assert.equal(queries.enBrandPlusCore.toLowerCase().includes('chilled'), false);
+  assert.ok(/\b(?:supplement|capsules)\b/i.test(queries.enAutocompleteQuery));
+
+  // Domain Relevance Filter rejects non-supplement noise ("butter", "ford", cars, cyclist biographies)
+  assert.equal(isSupplementDomainRelevant('blue bonnet butter recipe'), false);
+  assert.equal(isSupplementDomainRelevant('bluebonnet ford dealership texas'), false);
+  assert.equal(isSupplementDomainRelevant('أستون مارتن فاليانت الرياضية الجديدة'), false);
+  assert.equal(isSupplementDomainRelevant('بيتر لوتينبيرجير دراج نمساوي'), false);
+  assert.equal(isSupplementDomainRelevant('Bluebonnet Chelated Multiminerals 120 Capsules'), true);
+
+  const webFiltered = filterRelevantWebReferences([
+    { title: 'أستون مارتن فاليانت - سيارة رياضية', link: 'https://news.example/car', source: 'Google News' },
+    { title: 'بيتر لوتينبيرجير', link: 'https://ar.wikipedia.org/wiki/Peter', source: 'Wikipedia (AR)' },
+    { title: 'Bluebonnet Chelated Multiminerals supplement 120 capsules', link: 'https://en.wikipedia.org/wiki/Chelated', source: 'Wikipedia (EN)' },
+  ], product, attrs);
+  assert.equal(webFiltered.length, 1);
+  assert.ok(webFiltered[0].title.includes('Multiminerals'));
+
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    const u = new URL(input);
+    if (u.hostname === 'suggestqueries.google.com') {
+      return Response.json(['', [
+        'blue bonnet butter',
+        'bluebonnet ford',
+        'bluebonnet chelated multiminerals 120 capsules',
+        'سعر مكمل بلو بونيت معادن 120 كبسولة',
+      ]]);
+    }
+    if (u.hostname === 'news.google.com') {
+      return new Response('<rss><channel><item><title>أستون مارتن فاليانت</title><link>https://news.example/valiant</link></item></channel></rss>', { status: 200 });
+    }
+    if (u.hostname === 'ar.wikipedia.org') {
+      return Response.json(['', ['بيتر لوتينبيرجير'], [], ['https://ar.wikipedia.org/wiki/Peter']]);
+    }
+    if (u.hostname === 'en.wikipedia.org') {
+      return Response.json(['', ['Bluebonnet (car)', 'Chelated mineral supplement'], [], ['https://en.wikipedia.org/wiki/Car', 'https://en.wikipedia.org/wiki/Mineral']]);
+    }
+    return Response.json([]);
+  });
+
+  // Blacklisted "صُنع وفق معايير GMP في مصر" on imported US brand triggers mismatch & prevents marking desc valid ("مطابق للحالي")
+  const auditRes = runCatalogSeoAudit([product]);
+  const audited = auditRes.results[0];
+  assert.ok(audited.issueCodes.includes('mismatch_origin_country'));
+  assert.equal(audited.statusTier, 'needs_review');
+
+  const suggestionRes = await generateSeoSuggestionForProduct(product, audited, {
+    seo_enable_google_web: true,
+    seo_enable_google_shop: false,
+    seo_enable_ddg: false,
+    seo_enable_yahoo: false,
+    seo_enable_wiki_news: true,
+  });
+  assert.equal(suggestionRes.suggestion.needsDescUpdate, true);
+  assert.equal(/معايير\s*GMP\s*في\s*مصر/i.test(suggestionRes.suggestion.desc), false);
+  assert.equal(suggestionRes.research.googleWebSuggestions.includes('blue bonnet butter'), false);
+  assert.equal(suggestionRes.research.googleWebSuggestions.includes('bluebonnet ford'), false);
+  assert.equal(suggestionRes.research.openWebReferences.some((r) => /أستون مارتن|لوتينبيرجير/.test(r.title)), false);
 });

@@ -4,8 +4,35 @@ function cleanText(val) {
   return String(val || '').replace(/\s+/g, ' ').trim();
 }
 
+const PLACEHOLDER_BRAND_REGEX = /^(?:other|أخرى|غير\s*محدد|غير\s*معروف|بدون\s*براند|بدون\s*ماركة|none|n\/a|na|generic|unknown|the\s*vitahub)$/i;
+
+function isPlaceholderBrand(brandName = '') {
+  const clean = cleanText(brandName);
+  return !clean || PLACEHOLDER_BRAND_REGEX.test(clean);
+}
+
+const SUPPLEMENT_TYPO_RULES = [
+  [/\bsolari\b/gi, 'Solaray'],
+  [/\bchilled\b/gi, 'Chelated'],
+  [/\blutemaz\b/gi, 'Lutemax'],
+  [/\bsolger\b/gi, 'Solgar'],
+  [/\bmagnisium\b|\bmagnezium\b/gi, 'Magnesium'],
+  [/\bcalcim\b/gi, 'Calcium'],
+  [/\bvitmain\b|\bvitatmin\b/gi, 'Vitamin'],
+  [/\bjarrow\s+formula\b/gi, 'Jarrow Formulas'],
+];
+
+function normalizeSupplementTypos(val) {
+  let out = cleanText(val);
+  if (!out) return '';
+  for (const [pattern, replacement] of SUPPLEMENT_TYPO_RULES) {
+    out = out.replace(pattern, replacement);
+  }
+  return cleanText(out);
+}
+
 function normalizeMatchText(val) {
-  return cleanText(val)
+  return normalizeSupplementTypos(val)
     .toLowerCase()
     .replace(/['’`]/g, '')
     .replace(/[^a-z0-9\u0600-\u06FF\s]/g, ' ')
@@ -51,30 +78,45 @@ const BRAND_ORIGIN_ENTRIES = [
   { patterns: ['natural factors', 'ناتشورال فاكتورز'], brandDisplay: 'Natural Factors', countryCode: 'CA', countryAr: 'كندا', countryEn: 'Canada', isImported: true },
   // USA
   { patterns: ['now foods', 'now', 'ناو فودز', 'ناو'], brandDisplay: 'NOW Foods', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
-  { patterns: ['solgar', 'سولجار', 'سولغار'], brandDisplay: 'Solgar', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
-  { patterns: ['solaray', 'سولاراي'], brandDisplay: 'Solaray', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['solgar', 'solger', 'سولجار', 'سولغار'], brandDisplay: 'Solgar', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['solaray', 'solari', 'سولاراي'], brandDisplay: 'Solaray', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['bluebonnet', 'bluebonnet nutrition', 'blue bonnet', 'بلو بونيت', 'بلوبونيت'], brandDisplay: 'Bluebonnet', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['swanson', 'سوانسون'], brandDisplay: 'Swanson', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['natures way', 'nature way', 'نيتشرز واي'], brandDisplay: "Nature's Way", countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['natures bounty', 'نيتشرز باونتي'], brandDisplay: "Nature's Bounty", countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['nature made', 'نيتشر ميد'], brandDisplay: 'Nature Made', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
-  { patterns: ['doctors best', 'دكتورز بيست'], brandDisplay: "Doctor's Best", countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['doctors best', 'doctor best', 'dr best', 'دكتورز بيست', 'دكتورز بست'], brandDisplay: "Doctor's Best", countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['nordic naturals', 'نورديك ناتشورالز'], brandDisplay: 'Nordic Naturals', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['california gold nutrition', 'كاليفورنيا جولد'], brandDisplay: 'California Gold Nutrition', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['carlson', 'كارلسون'], brandDisplay: 'Carlson', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['life extension', 'لايف اكستنشن'], brandDisplay: 'Life Extension', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
-  { patterns: ['jarrow formulas', 'جارو'], brandDisplay: 'Jarrow Formulas', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['jarrow formulas', 'jarrow formula', 'جارو'], brandDisplay: 'Jarrow Formulas', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['garden of life', 'جاردن اوف لايف'], brandDisplay: 'Garden of Life', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['21st century', '21 سينشري'], brandDisplay: '21st Century', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['thorne', 'ثورن'], brandDisplay: 'Thorne', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
   { patterns: ['nutricost', 'نيوتريكوست'], brandDisplay: 'Nutricost', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['source naturals', 'سورس ناتشورالز'], brandDisplay: 'Source Naturals', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['country life', 'كانتري لايف'], brandDisplay: 'Country Life', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['pure encapsulations', 'بيور انكابسوليشنز'], brandDisplay: 'Pure Encapsulations', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['sports research', 'سبورتس ريسيرش'], brandDisplay: 'Sports Research', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['kal', 'كال'], brandDisplay: 'KAL', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['mason natural', 'ماسون ناتشورال'], brandDisplay: 'Mason Natural', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['puritans pride', 'بيوريتانز برايد'], brandDisplay: "Puritan's Pride", countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['dr tobias', 'دكتور توبياس'], brandDisplay: 'Dr. Tobias', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['dr whitaker', 'دكتور ويتاكر'], brandDisplay: 'Dr. Whitaker', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['dr mercola', 'دكتور ميركولا'], brandDisplay: 'Dr. Mercola', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
+  { patterns: ['dr berg', 'دكتور بيرج'], brandDisplay: 'Dr. Berg', countryCode: 'US', countryAr: 'الولايات المتحدة الأمريكية', countryEn: 'United States', isImported: true },
 ];
 
+const BRAND_STOP_TOKENS = new Set(['dr', 'mr', 'mrs', 'ms', 'the', 'inc', 'co', 'corp', 'llc', 'foods', 'labs', 'lab', 'nutrition', 'naturals', 'health', 'usa']);
+
 const COMPETING_BRAND_SIGNATURES = BRAND_ORIGIN_ENTRIES.flatMap((entry) =>
-  entry.patterns.filter((p) => p.length >= 3).map((p) => ({ pattern: p, group: entry.brandDisplay.toLowerCase() }))
+  entry.patterns.filter((p) => p.length >= 3 && p !== 'now').map((p) => ({ pattern: p, group: entry.brandDisplay.toLowerCase() }))
 );
 
 function detectBrandAndOrigin(brandName, title = '', titleEn = '') {
-  const brandNorm = normalizeMatchText(brandName);
+  const safeBrandInput = isPlaceholderBrand(brandName) ? '' : cleanText(brandName);
+  const brandNorm = normalizeMatchText(safeBrandInput);
   const titleNorm = normalizeMatchText(`${title} ${titleEn}`);
 
   const matchEntry = (targetText) => {
@@ -92,9 +134,13 @@ function detectBrandAndOrigin(brandName, title = '', titleEn = '') {
 
   const matched = matchEntry(brandNorm) || matchEntry(titleNorm);
   if (matched) {
+    const useCanonicalForAlias = !safeBrandInput ||
+      ['dr best', 'solari', 'blue bonnet'].includes(brandNorm) ||
+      brandNorm === 'doctors best';
     return {
-      detectedBrand: cleanText(brandName) || matched.brandDisplay,
+      detectedBrand: useCanonicalForAlias ? matched.brandDisplay : safeBrandInput,
       brandGroup: matched.brandDisplay.toLowerCase(),
+      isCanonical: true,
       countryCode: matched.countryCode,
       countryAr: matched.countryAr,
       countryEn: matched.countryEn,
@@ -104,8 +150,9 @@ function detectBrandAndOrigin(brandName, title = '', titleEn = '') {
   }
 
   return {
-    detectedBrand: cleanText(brandName),
+    detectedBrand: safeBrandInput,
     brandGroup: brandNorm,
+    isCanonical: false,
     countryCode: null,
     countryAr: '',
     countryEn: '',
@@ -114,17 +161,39 @@ function detectBrandAndOrigin(brandName, title = '', titleEn = '') {
   };
 }
 
+function areBrandsEquivalent(brandA = '', brandB = '', titleContext = '') {
+  const metaA = detectBrandAndOrigin(brandA, titleContext, titleContext);
+  const metaB = detectBrandAndOrigin(brandB);
+  const effA = normalizeMatchText(metaA.detectedBrand);
+  const effB = normalizeMatchText(metaB.detectedBrand);
+  if (!effA || !effB) return false;
+  if (effA === effB) return true;
+
+  if ((metaA.isCanonical || metaB.isCanonical) && metaA.brandGroup && metaB.brandGroup) {
+    return metaA.brandGroup === metaB.brandGroup;
+  }
+
+  const wordsA = effA.split(' ').filter((w) => w.length >= 2 && !BRAND_STOP_TOKENS.has(w));
+  const wordsB = effB.split(' ').filter((w) => w.length >= 2 && !BRAND_STOP_TOKENS.has(w));
+  if (wordsA.length === 0 || wordsB.length === 0) return false;
+  return wordsA.length <= wordsB.length
+    ? wordsA.every((w) => wordsB.includes(w))
+    : wordsB.every((w) => wordsA.includes(w));
+}
+
 function isBrandPresentInText(text, brandName = '') {
+  if (isPlaceholderBrand(brandName)) return false;
   const normText = normalizeMatchText(text);
   const normBrand = normalizeMatchText(brandName);
   if (!normText || !normBrand) return false;
   if (normText.includes(normBrand)) return true;
 
+  const brandMeta = detectBrandAndOrigin(brandName);
   for (const entry of BRAND_ORIGIN_ENTRIES) {
-    const matchesEntry = entry.patterns.some((p) => {
+    const matchesEntry = entry.brandDisplay.toLowerCase() === brandMeta.brandGroup || entry.patterns.some((p) => {
       const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       return new RegExp(`(?:^|\\s)${esc}(?:\\s|$)`, 'i').test(normBrand);
-    }) || entry.brandDisplay.toLowerCase() === normBrand;
+    });
     if (!matchesEntry) continue;
     if (entry.patterns.some((p) => {
       const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -134,6 +203,17 @@ function isBrandPresentInText(text, brandName = '') {
     }
   }
   return false;
+}
+
+const DOMAIN_NOISE_BLOCKLIST = /\b(?:ford|butter|margarine|aston\s*martin|valiant|valhalla|dealer|dealership|sedan|suv|truck|car\s+review|football|soccer|singer|songwriter|actor|actress|politician|cyclist|movie|film|album|discography|municipality|recipe|baking|cake|pastry)\b|(?:أستون\s*مارتن|فاليانت|فورد|زبدة|سمن|سيارة|سيارات|كرة\s*قدم|مغني|ممثل|فيلم|مسلسل|سياسي|دراج|لوتينبيرجير|وصفة\s*طبخ|معجنات)/i;
+
+const DOMAIN_RELEVANCE_ALLOWLIST = /\b(?:mg|mcg|ug|iu|supplement|supplements|vitamin|vitamins|mineral|minerals|capsule|capsules|vegcap|vegcaps|vcap|vcaps|softgel|softgels|tablet|tablets|gumm(?:y|ies)|health|benefit|benefits|dosage|dose|serving|servings|nutrition|nutritional|amino|probiotic|herbal|extract|chelated|magnesium|zinc|calcium|iron|omega|biotin|collagen|vitex|chasteberry|multimineral|multivitamin|carnitine|coq10|sp[\s-]*7c|price|buy)\b|(?:ملغ|ملجم|مكجم|ميكروجرام|وحدة\s*دولية|مكمل|مكملات|فيتامين|فيتامينات|معادن|معدن|كبسول|قرص|أقراص|صحة|فوائد|سعر|جرعة|تغذية|مستخلص|عشبي|مغنيسيوم|ماغنيسيوم|زنك|كالسيوم|حديد|أوميجا|شيلاتد|مخلب|بيوتين|كولاجين|فيتكس|شراء)/i;
+
+function isSupplementDomainRelevant(text = '', title = '') {
+  const combined = cleanText(`${title} ${text}`);
+  if (!combined) return false;
+  if (DOMAIN_NOISE_BLOCKLIST.test(combined)) return false;
+  return DOMAIN_RELEVANCE_ALLOWLIST.test(combined);
 }
 
 function isNutritionOrSupplementText(text, pageTitle = '') {
@@ -205,6 +285,59 @@ const VARIANT_QUALIFIER_GROUPS = [
   },
 ];
 
+function detectDosageForm(text = '') {
+  const raw = cleanText(text).toLowerCase();
+  if (!raw) return 'other';
+  if (/كبسول(?:ة|ات)?\s*هلامية|سوفت\s*جل|\bsoftgels?\b/i.test(raw)) return 'softgel';
+  if (/علكة|جاميز|\bgumm(?:y|ies)\b|chew(?:able)?\s+gumm/i.test(raw)) return 'gummy';
+  if (/كبسول(?:ة|ات)?(?:\s*(?:نباتية|جافة))?|\bveg(?:gie)?\s*caps?\b|\bvcaps?\b|\bveggie\s*cap|\b\d+\s*veg\b|\bcapsules?\b|\bcaps?\b/i.test(raw)) return 'capsule';
+  if (/قرص|أقراص|تابلت|\btablets?\b|\btabs?\b|\bcaplets?\b/i.test(raw)) return 'tablet';
+  if (/شراب|قطرات|نقط|سائل|\bliquid\b|\bdrops?\b|\bsyrup\b|\btincture\b/i.test(raw)) return 'liquid';
+  if (/بودرة|مسحوق|\bpowder\b|\bscoop\b/i.test(raw)) return 'powder';
+  if (/كريم|مرهم|دهان|\bcream\b|\blotion\b|\bointment\b/i.test(raw)) return 'cream';
+  return 'other';
+}
+
+function areDosageFormsCompatible(targetForm = 'other', candidateForm = 'other', requireExplicit = false) {
+  if (!targetForm || targetForm === 'other') return true;
+  if (!candidateForm || candidateForm === 'other') return !requireExplicit;
+  return targetForm === candidateForm;
+}
+
+const NEGATION_PREFIX_RX = /(?:^|[\s,،(:\[-])(?:و?(?:بدون|خالي\s+من|خالية\s+من|خالٍ\s+من|دون|لا\s+يحتوي(?:\s+على)?|لا\s+تحتوي(?:\s+على)?)|no|without|free\s+of)(?:\s|$)/i;
+
+function isMatchNegated(text, matchIndex, matchLength) {
+  const lookbackStart = Math.max(0, matchIndex - 40);
+  const lookback = text.slice(lookbackStart, matchIndex);
+  const recentClause = lookback.split(/[.;!\n]+/).pop() || '';
+  const negMatches = recentClause.match(new RegExp(NEGATION_PREFIX_RX.source, 'gi'));
+  if (negMatches) {
+    const lastToken = negMatches[negMatches.length - 1];
+    const lastIdx = recentClause.lastIndexOf(lastToken);
+    const tailAfterNeg = recentClause.slice(lastIdx + lastToken.length);
+    if (!/(?:\b(?:contains|includes|with)\b|يحتوي\s+على|تحتوي\s+على|يضم)/i.test(tailAfterNeg)) {
+      return true;
+    }
+  }
+  const suffix = text.slice(matchIndex + matchLength, matchIndex + matchLength + 16);
+  return /^\s*[-]?\s*free\b/i.test(suffix);
+}
+
+function findUnnegatedMatches(text, variants) {
+  return variants.filter((v) => {
+    const flags = v.pattern.flags.includes('g') ? v.pattern.flags : `${v.pattern.flags}g`;
+    const rx = new RegExp(v.pattern.source, flags);
+    let m;
+    while ((m = rx.exec(text)) !== null) {
+      if (!isMatchNegated(text, m.index, m[0].length)) {
+        return true;
+      }
+      if (m[0].length === 0) rx.lastIndex += 1;
+    }
+    return false;
+  });
+}
+
 function checkVariantCompatibility(targetText, candidateText) {
   const tStr = cleanText(targetText);
   const cStr = cleanText(candidateText);
@@ -213,7 +346,7 @@ function checkVariantCompatibility(targetText, candidateText) {
   for (const grp of VARIANT_QUALIFIER_GROUPS) {
     const targetMatches = grp.variants.filter((v) => v.pattern.test(tStr));
     if (targetMatches.length === 0) continue;
-    const candMatches = grp.variants.filter((v) => v.pattern.test(cStr));
+    const candMatches = findUnnegatedMatches(cStr, grp.variants);
     const targetKeys = targetMatches.map((v) => v.key);
     const conflicting = candMatches.filter((v) => !targetKeys.includes(v.key));
     if (conflicting.length > 0) {
@@ -299,26 +432,47 @@ function validateLabelCandidateCompatibility({
   targetTitle = '',
   expectedCounts = [],
   candidateBrand = '',
+  candidateForm = '',
   candidateTitle = '',
   candidateText = '',
   candidateNetCounts = [],
   candidateServings = null,
+  candidateServingSize = null,
+  requireStrictMatch = false,
 }) {
   const combinedCandidate = cleanText(`${candidateTitle} ${candidateText}`).toLowerCase();
-  const candBrandNorm = normalizeMatchText(candidateBrand);
+  const resolvedBrand = targetBrandMeta?.detectedBrand || targetBrandMeta?.brandGroup || '';
 
-  if (targetBrandMeta?.brandGroup) {
-    const targetWords = normalizeMatchText(targetBrandMeta.detectedBrand).split(' ').filter((w) => w.length >= 2);
-    if (candBrandNorm && !targetWords.some((w) => candBrandNorm.includes(w))) {
+  if (resolvedBrand) {
+    if (candidateBrand && !areBrandsEquivalent(resolvedBrand, candidateBrand, targetTitle)) {
       return { ok: false, reason: 'cross_brand_candidate' };
     }
+    if (requireStrictMatch && !candidateBrand && !isBrandPresentInText(`${candidateTitle} ${candidateText}`, resolvedBrand)) {
+      return { ok: false, reason: 'missing_brand_candidate' };
+    }
+    const candNormText = normalizeMatchText(`${candidateTitle} ${candidateText}`);
     for (const sig of COMPETING_BRAND_SIGNATURES) {
-      if (sig.group === targetBrandMeta.brandGroup) continue;
+      if (sig.group === targetBrandMeta?.brandGroup) continue;
       const esc = sig.pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`(?:^|\\s)${esc}(?:\\s|$)`, 'i').test(normalizeMatchText(`${candidateTitle} ${candidateText}`))) {
+      if (new RegExp(`(?:^|\\s)${esc}(?:\\s|$)`, 'i').test(candNormText)) {
         return { ok: false, reason: `competing_brand_mention:${sig.group}` };
       }
     }
+  }
+
+  const normalizedTargetForm = targetForm && targetForm !== 'other' ? targetForm : detectDosageForm(targetTitle);
+  const explicitForm = detectDosageForm(candidateForm);
+  const titleForm = detectDosageForm(candidateTitle);
+  const servingForm = candidateServingSize ? detectDosageForm(String(candidateServingSize)) : 'other';
+  const detectedCandForm = explicitForm !== 'other'
+    ? explicitForm
+    : (titleForm !== 'other' ? titleForm : (servingForm !== 'other' ? servingForm : detectDosageForm(candidateText)));
+
+  if (!areDosageFormsCompatible(normalizedTargetForm, detectedCandForm, requireStrictMatch)) {
+    return {
+      ok: false,
+      reason: `dosage_form_mismatch:${normalizedTargetForm}_vs_${detectedCandForm}`,
+    };
   }
 
   // Enforce chemical variant parity (e.g. Acetyl L-Carnitine vs L-Carnitine Tartrate)
@@ -329,25 +483,47 @@ function validateLabelCandidateCompatibility({
     }
   }
 
-  // Enforce exact bottle count matching when target specifies a pack count (e.g. 60 vs 100 / 180)
-  const validExpectedCounts = (expectedCounts || []).map((c) => Number(String(c).replace(/[^\d]/g, ''))).filter((n) => n >= 10 && n <= 1000);
+  // Enforce bottle count and serving-size divisibility math (Total Count % Serving Size === 0)
+  const validExpectedCounts = (expectedCounts || [])
+    .map((c) => Number(String(c).replace(/[^\d]/g, '')))
+    .filter((n) => n >= 10 && n <= 1000);
+  const extractedTextCounts = (`${candidateTitle} ${candidateText}`.match(/\b(\d{2,4})\s*(?:veg\s*(?:caps?|capsules?)|vcaps?|capsules?|caps?|softgels?|tablets?|tabs?|gumm(?:y|ies))\b/gi) || [])
+    .map((m) => Number((m.match(/\d+/) || [0])[0]));
+  const netNums = [...(candidateNetCounts || []), ...extractedTextCounts]
+    .map((n) => Number(String(n).replace(/[^\d]/g, '')))
+    .filter((n) => n >= 10 && n <= 1000);
+
   if (validExpectedCounts.length > 0) {
-    const netNums = (candidateNetCounts || []).map((n) => Number(String(n).replace(/[^\d]/g, ''))).filter((n) => n >= 10 && n <= 1000);
     if (netNums.length > 0 && !validExpectedCounts.some((exp) => netNums.includes(exp))) {
       return { ok: false, reason: `pack_count_mismatch:expected_${validExpectedCounts.join(',')}_got_${netNums.join(',')}` };
     }
+    if (requireStrictMatch && netNums.length === 0) {
+      return { ok: false, reason: `pack_count_missing:expected_${validExpectedCounts.join(',')}` };
+    }
     const maxExpected = Math.max(...validExpectedCounts);
-    if (candidateServings && Number(candidateServings) > maxExpected) {
-      return { ok: false, reason: `servings_exceeds_pack:expected_${maxExpected}_got_${candidateServings}` };
+    const servingsNum = Number(String(candidateServings || '').match(/\d+/)?.[0] || 0);
+    if (servingsNum > maxExpected) {
+      return { ok: false, reason: `servings_exceeds_pack:expected_${maxExpected}_got_${servingsNum}` };
+    }
+
+    const servingUnitMatch = String(candidateServingSize || '').match(/(\d+(?:\.\d+)?)\s*(?:veg\s*(?:caps?|capsules?)|vcaps?|capsules?|caps?|softgels?|tablets?|tabs?|gumm(?:y|ies)|كبسول|قرص|أقراص|علكة)?/i);
+    const servingUnits = servingUnitMatch ? Number(servingUnitMatch[1]) : 0;
+    if (servingUnits >= 1 && Number.isInteger(servingUnits)) {
+      if (!validExpectedCounts.some((exp) => exp % servingUnits === 0)) {
+        return { ok: false, reason: `serving_math_not_divisible:${validExpectedCounts.join(',')}_mod_${servingUnits}` };
+      }
+      if (servingsNum >= 5 && !validExpectedCounts.some((exp) => exp === servingsNum * servingUnits)) {
+        return { ok: false, reason: `serving_math_mismatch:${servingsNum}x${servingUnits}_vs_${validExpectedCounts.join(',')}` };
+      }
     }
   }
 
   // Enforce dosage-form safety so gummies never inherit "do not chew / softgel" instructions or vice versa
-  if (targetForm === 'gummy') {
+  if (normalizedTargetForm === 'gummy') {
     if (/(do not chew|swallow whole|لا تمضغ|لا يُمضغ|تُبلع كاملة|كبسولة هلامية|كبسولات هلامية|\bsoftgels?\b)/i.test(combinedCandidate)) {
       return { ok: false, reason: 'gummy_vs_softgel_or_do_not_chew' };
     }
-  } else if (targetForm === 'softgel' || targetForm === 'capsule' || targetForm === 'tablet') {
+  } else if (normalizedTargetForm === 'softgel' || normalizedTargetForm === 'capsule' || normalizedTargetForm === 'tablet') {
     if (/(\bgumm(?:y|ies)\b|علكة للمضغ|جاميز|chew\s+\d+\s*gumm)/i.test(combinedCandidate)) {
       return { ok: false, reason: 'capsule_vs_gummy_mismatch' };
     }
@@ -435,6 +611,20 @@ function detectProductDataMismatches(product) {
       severity: 'critical',
       message: `تضارب بلد المنشأ: العلامة التجارية (${brandMeta.detectedBrand}) مصرية بينما يذكر النص أنها صُنعت في الولايات المتحدة أو عبوة مستوردة`,
     });
+  } else if (!brandMeta.isEgyptianBrand && brandMeta.brandGroup && /(?:وفق(?:اً|ا)?\s*لمعايير\s*gmp\s*في\s*مصر|معايير\s*(?:gmp|الجودة)\s*في\s*مصر|صُ?نع(?:ت)?\s*(?:في|وفق\s*معايير\s*[^.،\n]*\s*في)?\s*مصر|made\s+in\s+egypt|manufactured\s+in\s+egypt)/i.test(originStr)) {
+    mismatches.push({
+      code: 'mismatch_origin_country',
+      severity: 'critical',
+      message: `تضارب بلد المنشأ: العلامة التجارية (${brandMeta.detectedBrand}) مستوردة (${brandMeta.countryAr || 'خارج مصر'}) بينما يذكر النص أنها صُنعت وفق معايير GMP في مصر`,
+    });
+  }
+
+  if (/(?:^|\s)(?:من|by|brand\s*:)\s*other(?:\s|$|[.،,|])|\|\s*other(?:\s|$)/i.test(`${descText} ${usageText} ${product.seoTitle || ''} ${product.seoDesc || ''}`)) {
+    mismatches.push({
+      code: 'mismatch_placeholder_brand',
+      severity: 'high',
+      message: 'يحتوي النص أو الميتا على قيمة علامة تجارية وهمية ("Other") ويجب استبدالها أو حذفها',
+    });
   }
 
   if (brandMeta.brandGroup) {
@@ -480,11 +670,20 @@ function detectProductDataMismatches(product) {
         .map((m) => ({ val: Number((m.match(/\d+/) || [0])[0]), label: m })),
     ];
     const invalidServings = servingMatches.find((s) => s.val > titlePackCount && s.val <= 1000);
+    const servingSizeMatch = `${parsedKeyInfo.servingSize || ''} ${usageText} ${descText}`.match(/(?:حجم\s*الحصة|serving\s*size|الجرعة\s*اليومية|تناول)\s*[:：]?\s*(\d+)\s*(?:veg\s*(?:caps?|capsules?)|vcaps?|capsules?|softgels?|tablets?|tabs?|gumm(?:y|ies)|كبسول(?:ة|ات)|قرص|أقراص|علكة)/i);
+    const servingUnits = servingSizeMatch ? Number(servingSizeMatch[1]) : 0;
+
     if (invalidServings) {
       mismatches.push({
         code: 'mismatch_pack_count_servings',
         severity: 'critical',
         message: `تناقض عدد الحصص وحجم العبوة: العبوة تحتوي على ${titlePackCount} وحدة فقط بينما تم تسجيل عدد الحصص (${invalidServings.val}) بأكثر من محتوى العبوة`,
+      });
+    } else if (servingUnits >= 1 && (titlePackCount % servingUnits !== 0 || (servingMatches.length > 0 && servingMatches[0].val >= 5 && servingMatches[0].val * servingUnits !== titlePackCount))) {
+      mismatches.push({
+        code: 'mismatch_pack_count_servings',
+        severity: 'high',
+        message: `عدم تطابق حساب الحصص والجرعة: العبوة (${titlePackCount}) لا تتوافق حسابياً مع الجرعة (${servingUnits}) وعدد الحصص (${servingMatches[0]?.val || 'غير محدد'})`,
       });
     } else {
       const explicitOtherCounts = (`${descText} ${featuresText}`.match(/\b(\d{2,4})\s*(?:veg\s*capsule|softgel|كبسول(?:ة|ات)(?:\s*(?:نباتية|هلامية))?)/gi) || [])
@@ -583,14 +782,10 @@ async function fetchDailyMedLabel(query, targetBrandMeta, targetForm) {
     if (!res.ok || !(res.headers.get('content-type') || '').includes('application/json')) return null;
     const json = await res.json();
     const rows = Array.isArray(json?.data) ? json.data : [];
-    const brandWords = targetBrandMeta?.detectedBrand
-      ? normalizeMatchText(targetBrandMeta.detectedBrand).split(' ').filter((w) => w.length >= 2)
-      : [];
-    if (brandWords.length === 0) return null;
+    if (!targetBrandMeta?.detectedBrand) return null;
 
     const matched = rows.find((row) => {
-      const titleNorm = normalizeMatchText(row.title || '');
-      if (!brandWords.some((w) => titleNorm.includes(w))) return false;
+      if (!isBrandPresentInText(row.title || '', targetBrandMeta.detectedBrand)) return false;
       const check = validateLabelCandidateCompatibility({
         targetForm,
         targetBrandMeta,
@@ -708,8 +903,15 @@ async function fetchPubMedEvidence(queryEn) {
 
 module.exports = {
   BRAND_ORIGIN_ENTRIES,
+  isPlaceholderBrand,
+  normalizeSupplementTypos,
+  normalizeMatchText,
   detectBrandAndOrigin,
+  areBrandsEquivalent,
   isBrandPresentInText,
+  isSupplementDomainRelevant,
+  detectDosageForm,
+  areDosageFormsCompatible,
   checkVariantCompatibility,
   isExcipientFillerStatement,
   inferSupplementDomainCategory,

@@ -1,7 +1,18 @@
 const crypto = require('node:crypto');
 const Fuse = require('fuse.js');
 const { slugify, getProductUrlParam } = require('../utils/slug');
-const { detectBrandAndOrigin, isBrandPresentInText, detectProductDataMismatches } = require('./trustedSupplementSources');
+const {
+  isPlaceholderBrand,
+  normalizeSupplementTypos,
+  normalizeMatchText,
+  detectBrandAndOrigin,
+  areBrandsEquivalent,
+  isBrandPresentInText,
+  isSupplementDomainRelevant,
+  detectDosageForm,
+  detectProductDataMismatches,
+  validateLabelCandidateCompatibility,
+} = require('./trustedSupplementSources');
 
 const AUDITOR_LOG_ACTION = 'SEO_AUDITOR_SNAPSHOT';
 const ROLLBACK_LOG_ACTION = 'SEO_AUDITOR_ROLLBACK';
@@ -69,7 +80,9 @@ function computeContentHash(obj) {
  * strengths, pack sizes, weights, or forms are NOT falsely treated as duplicates.
  */
 function extractSupplementAttributes(product) {
-  const titleText = `${product.title || ''} ${product.titleEn || ''} ${product.sizes || ''}`;
+  const titleArNorm = normalizeSupplementTypos(product.title || '');
+  const titleEnNorm = normalizeSupplementTypos(product.titleEn || '');
+  const titleText = `${titleArNorm} ${titleEnNorm} ${product.sizes || ''}`;
   const lower = titleText.toLowerCase();
 
   // Concentrations / strengths (mg, mcg, iu, g per dose, %)
@@ -77,38 +90,40 @@ function extractSupplementAttributes(product) {
   const strengths = Array.from(new Set(strengthMatches.map((s) => s.replace(/\s+/g, ' ').trim()))).sort();
 
   // Pack sizes / counts (tablets, capsules, softgels, gummies, servings, weights)
-  const countMatches = lower.match(/\b\d+\s*(?:tabs?|tablets?|veg(?:gie)?(?:\s*caps?(?:ules?)?)?|vcaps?|caps?(?:ules?)?|softgels?|gumm(?:y|ies)|lozenges|chews|servings?|oz|lb|kg|مل|قرص|أقراص|كبسول(?:ة|ات)(?:\s*(?:نباتية|هلامية))?|علك(?:ة|ات)|كيس)(?=$|[\s،,.;:()|])/gi) || [];
+  const countMatches = lower.match(/\b\d+\s*(?:tabs?|tablets?|veg(?:gie)?(?:\s*caps?(?:ules?)?)?|vcaps?|veg\b|caps?(?:ules?)?|softgels?|gumm(?:y|ies)|lozenges|chews|servings?|oz|lb|kg|مل|قرص|أقراص|كبسول(?:ة|ات)(?:\s*(?:نباتية|هلامية))?|علك(?:ة|ات)|كيس)(?=$|[\s،,.;:()|])/gi) || [];
   const packCounts = Array.from(new Set(countMatches.map((s) => s.replace(/\s+/g, ' ').trim()))).sort();
 
-  let form = 'other';
-  if (/softgel|هلامية|جيل/.test(lower)) form = 'softgel';
-  else if (/\b(?:veg(?:gie)?\s*)?caps?(?:ules?)?\b|\bvcaps?\b|\d\s+veg\b|كبسول/.test(lower)) form = 'capsule';
-  else if (/tablet|tab\b|قرص|أقراص/.test(lower)) form = 'tablet';
-  else if (/gumm|علكة/.test(lower)) form = 'gummy';
-  else if (/powder|مسحوق|بودرة/.test(lower)) form = 'powder';
-  else if (/liquid|drops?|syrup|سائل|قطرات|شراب/.test(lower)) form = 'liquid';
+  const form = detectDosageForm(lower);
 
-  const brandName = cleanText(product.brand?.nameEn || product.brand?.name || '');
+  const rawBrandName = cleanText(product.brand?.nameEn || product.brand?.name || '');
+  const brandMeta = detectBrandAndOrigin(rawBrandName, titleArNorm, titleEnNorm);
+  const brandName = isPlaceholderBrand(rawBrandName) ? brandMeta.detectedBrand : rawBrandName;
+  const canonicalBrand = brandMeta.brandGroup || brandName.toLowerCase();
   const categoryName = cleanText(product.category?.nameEn || product.category?.name || '');
   const ingredientsText = cleanText(`${product.ingredients || ''} ${product.ingredientsEn || ''}`);
 
-  // Strip numbers, brand, units, and dosage forms to get the core active ingredient/product identity
-  let core = `${product.titleEn || ''} ${product.title || ''}`.toLowerCase();
-  if (brandName) {
-    const escapedBrand = brandName.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Strip numbers, brand/alias variants, units, and dosage forms to isolate active ingredient tokens
+  let core = `${titleEnNorm} ${titleArNorm}`.toLowerCase();
+  for (const stripTarget of [rawBrandName, brandName, canonicalBrand]) {
+    if (!stripTarget || isPlaceholderBrand(stripTarget)) continue;
+    const escapedBrand = stripTarget.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     core = core.replace(new RegExp(escapedBrand, 'g'), ' ');
   }
   core = core
+    .replace(/\b(?:dr\.?\s*best|doctor'?s\s*best|blue\s*bonnet|bluebonnet|solaray|solari|now\s*foods|other)\b/gi, ' ')
+    .replace(/(?:دكتورز\s*بي?ست|بلو\s*بونيت|سولاراي|ناو\s*فودز)/g, ' ')
     .replace(/\b\d+(?:[.,]\d+)?\b/g, ' ')
-    .replace(/\b(?:mg|mcg|ug|iu|gm|ml|oz|lb|kg|tabs?|tablets?|caps?|capsules?|vcaps?|veg|softgels?|gummies|lozenges|for|with|and|the|vitahub|in|of|original)\b/g, ' ')
-    .replace(/\b(?:ملغ|ملجم|مكجم|ميكروجرام|وحدة|دولية|قرص|أقراص|كبسولة|كبسولات|هلامية|نباتية|جم|أصلي|في|مصر)\b/g, ' ')
+    .replace(/\b(?:mg|mcg|ug|iu|gm|ml|oz|lb|kg|tabs?|tablets?|caps?|capsules?|vcaps?|vegcaps?|veg|softgels?|gummies|lozenges|for|with|and|the|vitahub|in|of|original)\b/g, ' ')
+    .replace(/\b(?:ملغ|ملجم|مكجم|ميكروجرام|وحدة|دولية|قرص|أقراص|كبسولة|كبسولات|هلامية|نباتية|جم|أصلي|في|مصر|من)\b/g, ' ')
     .replace(/[^\w\u0600-\u06FF]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
   return {
-    brandNormalized: brandName.toLowerCase(),
+    brandNormalized: canonicalBrand,
     brandDisplay: brandName,
+    canonicalBrand,
+    brandOriginMeta: brandMeta,
     categoryNormalized: categoryName.toLowerCase(),
     categoryDisplay: categoryName,
     strengths,
@@ -192,18 +207,29 @@ function buildSimilarProductsMap(products) {
       const other = docsById.get(otherId);
       if (!other) continue;
 
-      const sameBrand = Boolean(doc.attrs.brandNormalized && doc.attrs.brandNormalized === other.attrs.brandNormalized);
+      const sameBrand = Boolean(
+        (doc.attrs.canonicalBrand && doc.attrs.canonicalBrand === other.attrs.canonicalBrand) ||
+        areBrandsEquivalent(doc.attrs.brandDisplay, other.attrs.brandDisplay, `${doc.title} ${other.title}`)
+      );
+      const bothUnbranded = !doc.attrs.canonicalBrand && !other.attrs.canonicalBrand;
       const sameCategory = doc.product.categoryId === other.product.categoryId;
       const strengthOverlap = doc.attrs.strengths.filter((s) => other.attrs.strengths.includes(s));
       const sameStrength = doc.attrs.strengths.length > 0 && other.attrs.strengths.length > 0 &&
         strengthOverlap.length === Math.max(doc.attrs.strengths.length, other.attrs.strengths.length);
       const differentStrength = doc.attrs.strengths.length > 0 && other.attrs.strengths.length > 0 && !sameStrength;
 
-      const countOverlap = doc.attrs.packCounts.filter((s) => other.attrs.packCounts.includes(s));
-      const sameSize = doc.attrs.packCounts.length > 0 && other.attrs.packCounts.length > 0 &&
-        countOverlap.length === Math.max(doc.attrs.packCounts.length, other.attrs.packCounts.length);
-      const differentSize = doc.attrs.packCounts.length > 0 && other.attrs.packCounts.length > 0 && !sameSize;
+      const docCountNums = doc.attrs.packCounts.map((c) => Number(c.match(/\d+/)?.[0] || 0)).filter(Boolean);
+      const otherCountNums = other.attrs.packCounts.map((c) => Number(c.match(/\d+/)?.[0] || 0)).filter(Boolean);
+      const sameCountNumber = docCountNums.length > 0 && otherCountNums.length > 0 &&
+        docCountNums.some((n) => otherCountNums.includes(n));
+      const differentSize = docCountNums.length > 0 && otherCountNums.length > 0 && !sameCountNumber;
       const differentForm = doc.attrs.form !== 'other' && other.attrs.form !== 'other' && doc.attrs.form !== other.attrs.form;
+
+      const docToks = doc.coreTokens.split(/\s+/).filter((w) => w.length >= 2);
+      const otherToks = other.coreTokens.split(/\s+/).filter((w) => w.length >= 2);
+      const smallerSet = docToks.length <= otherToks.length ? docToks : otherToks;
+      const largerSet = new Set(docToks.length <= otherToks.length ? otherToks : docToks);
+      const isCoreContained = smallerSet.length >= 2 && smallerSet.every((t) => largerSet.has(t));
 
       let relationType = 'related_alternative';
       const differences = [];
@@ -214,7 +240,16 @@ function buildSimilarProductsMap(products) {
       if (differentSize) differences.push(`حجم/عدد مختلف (${other.attrs.packCounts.join(' / ')} مقابل ${doc.attrs.packCounts.join(' / ')})`);
       if (differentForm) differences.push(`شكل صيدلاني مختلف (${other.attrs.form} مقابل ${doc.attrs.form})`);
 
-      if (sameBrand && !differentStrength && !differentSize && !differentForm && similarityScore >= 72) {
+      const isDuplicate =
+        !differentStrength &&
+        !differentSize &&
+        !differentForm &&
+        (
+          (sameBrand && (similarityScore >= 72 || (isCoreContained && similarityScore >= 58))) ||
+          (bothUnbranded && similarityScore >= 85)
+        );
+
+      if (isDuplicate) {
         relationType = 'potential_duplicate';
       } else if ((differentStrength || differentSize || differentForm) && similarityScore >= 52) {
         relationType = 'variant_difference';
@@ -230,6 +265,8 @@ function buildSimilarProductsMap(products) {
         url: `/product/${getProductUrlParam(other.product)}`,
         similarityScore,
         relationType,
+        tag: isDuplicate ? 'duplicate_warning' : (relationType === 'variant_difference' ? 'variant_difference' : 'similar_product'),
+        duplicateWarning: isDuplicate,
         sameBrand,
         sameCategory,
         strengths: other.attrs.strengths,
@@ -249,8 +286,11 @@ function buildRenderedMetaTitle(product) {
   let title = cleanText(product.seoTitle || product.title)
     .replace(/\s*\|\s*The\s*VitaHub/gi, '')
     .replace(/\s*\|\s*ذا\s*فيتا\s*هوب/g, '')
+    .replace(/\s*\|\s*Other\s*$/i, '')
     .trim();
-  const brandName = cleanText(product.brand?.name || '');
+  const rawBrand = cleanText(product.brand?.name || '');
+  const detectedMeta = detectBrandAndOrigin(rawBrand, product.title, product.titleEn);
+  const brandName = isPlaceholderBrand(rawBrand) ? detectedMeta.detectedBrand : rawBrand;
   if (brandName && !isBrandPresentInText(title, brandName)) {
     title = `${title} | ${brandName}`;
   }
@@ -286,7 +326,7 @@ function auditSingleProduct(product, duplicateCounters, similarProducts, siteUrl
   } else {
     if (metaTitle.length < 25) addIssue('weak_meta_title', 'high', 'Meta Title', 10, `Meta Title قصير جداً (${metaTitle.length} حرف)؛ يوصى بـ 35–60 حرفاً`);
     if (fullTitleTag.length > 72) addIssue('long_meta_title', 'medium', 'Meta Title', 6, `عنوان المتصفح الكامل طويل (${fullTitleTag.length} حرف) وقد يُقتطع في نتائج Google`);
-    if (product.brand?.name && !cleanTitle.toLowerCase().includes(product.brand.name.toLowerCase()) && !metaTitle.toLowerCase().includes(product.brand.name.toLowerCase())) {
+    if (attrs.brandDisplay && !isBrandPresentInText(cleanTitle, attrs.brandDisplay) && !isBrandPresentInText(metaTitle, attrs.brandDisplay)) {
       addIssue('title_missing_brand', 'low', 'Meta Title', 3, 'العنوان لا يتضمن اسم العلامة التجارية');
     }
   }
@@ -467,11 +507,9 @@ function auditSingleProduct(product, duplicateCounters, similarProducts, siteUrl
 
   const finalScore = Math.max(0, Math.min(100, score));
   let statusTier = 'excellent';
-  if (noSeoAtAll || finalScore < 50) statusTier = noSeoAtAll ? 'missing_seo' : 'needs_review';
+  if (noSeoAtAll) statusTier = 'missing_seo';
+  else if (finalScore < 50 || issues.some((i) => i.severity === 'critical')) statusTier = 'needs_review';
   else if (finalScore < 85) statusTier = 'needs_improvement';
-  if (issues.some((i) => i.severity === 'critical') && statusTier === 'excellent') {
-    statusTier = 'needs_review';
-  }
 
   return {
     id: product.id,
@@ -713,15 +751,17 @@ async function fetchWikipediaOpenSearch(query, lang = 'ar') {
 }
 
 function buildProductSearchQueries(product, attrs) {
-  const brand = cleanText(attrs.brandDisplay);
-  const titleAr = cleanText(product.title);
-  const titleEn = cleanText(product.titleEn || '');
+  const rawBrand = cleanText(attrs.brandDisplay);
+  const resolvedMeta = detectBrandAndOrigin(rawBrand, product.title, product.titleEn);
+  const brand = isPlaceholderBrand(rawBrand) ? resolvedMeta.detectedBrand : rawBrand;
+  const titleAr = normalizeSupplementTypos(cleanText(product.title));
+  const titleEn = normalizeSupplementTypos(cleanText(product.titleEn || ''));
 
   const enStopWords = new Set([
     'veg', 'veggie', 'veggies', 'vegetarian', 'vegan', 'vegcap', 'vegcaps', 'vcaps', 'caps', 'capsule', 'capsules',
     'tablet', 'tablets', 'tabs', 'softgel', 'softgels', 'gelatin', 'gel', 'chewable', 'gummy',
     'gummies', 'powder', 'liquid', 'drops', 'count', 'ct', 'pcs', 'pieces', 'pack', 'plus',
-    'with', 'and', 'for', 'the', 'original',
+    'with', 'and', 'for', 'the', 'original', 'other',
   ]);
   const enTokens = titleEn
     .toLowerCase()
@@ -730,14 +770,18 @@ function buildProductSearchQueries(product, attrs) {
     .replace(/\b\d+(?:[.,]\d+)?\s*(?:mg|mcg|ug|iu|g|gm|ml|%|tabs?|tablets?|caps?|capsules?|vcaps?|veg\s*caps?|softgels?|gummies|lozenges|chews|oz|lb|kg)\b/g, ' ')
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
-    .filter((w) => (w.length >= 3 || /^[abcdek]\d{0,2}$/i.test(w)) && !/^\d+$/.test(w) && !enStopWords.has(w));
+    .filter((w) => (w.length >= 2 || /^[abcdek]\d{0,2}$/i.test(w)) && !/^\d+$/.test(w) && !enStopWords.has(w));
 
-  const brandEnTokens = brand.toLowerCase().split(/\s+/).filter(Boolean);
-  const nonBrandEn = enTokens.filter((t) => !brandEnTokens.includes(t));
+  const brandEnTokens = new Set([
+    ...brand.toLowerCase().split(/\s+/),
+    ...(resolvedMeta.brandGroup ? resolvedMeta.brandGroup.split(/\s+/) : []),
+    'dr', 'doctors', 'best',
+  ].filter(Boolean));
+  const nonBrandEn = enTokens.filter((t) => !brandEnTokens.has(t));
   const enIngredient = nonBrandEn.slice(0, 2).join(' ') || enTokens.slice(0, 2).join(' ');
-  const enBrandPlusCore = cleanText(`${brand} ${enIngredient}`).slice(0, 45);
+  const enBrandPlusCore = cleanText(`${brand} ${enIngredient}`).slice(0, 48);
   const firstStrength = attrs.strengths[0] || '';
-  const enStrengthQuery = cleanText(`${enIngredient} ${firstStrength}`).slice(0, 45);
+  const enStrengthQuery = cleanText(`${enIngredient} ${firstStrength}`).slice(0, 48);
 
   const vitaminPhraseMatch = titleAr.match(/(?:فيتامين|أوميجا|اوميجا)\s+(?:د\s*3|دال|د|ب\s*\d*|ك\s*\d*|سي|هـ|أ|3)/i);
   const arStopWords = new Set([
@@ -745,17 +789,18 @@ function buildProductSearchQueries(product, attrs) {
     'قرص', 'أقراص', 'اقراص', 'هلامية', 'نباتية', 'مضغ', 'سائل', 'بودرة', 'مسحوق',
     'قطرات', 'من', 'في', 'على', 'مع', 'عبوة', 'الأصلي', 'أصلي', 'الأصلية', 'حبة', 'حبات',
   ]);
+  const arBrandWords = new Set(['سولاراي', 'سولاري', 'سولجار', 'ناو', 'فودز', 'بلو', 'بونيت', 'بلوبونيت', 'دكتورز', 'بيست', 'بست', 'كاليفورنيا', 'جولد', 'ثورن']);
   const arTokens = titleAr
     .replace(/[,،()]+/g, ' ')
     .split(/[\s\-–|]+/)
     .map((w) => w.trim())
-    .filter((w) => w.length >= 2 && /[\u0600-\u06FF]/.test(w) && !arStopWords.has(w) && !/^\d+$/.test(w));
+    .filter((w) => w.length >= 2 && /[\u0600-\u06FF]/.test(w) && !arStopWords.has(w) && !arBrandWords.has(w) && !/^\d+$/.test(w));
 
   // Preserve exact named vitamin/omega qualifiers (e.g. فيتامين د3, أوميجا 3) before falling back to noun pair
   const vitexName = titleAr.match(/فيتكس|شجرة\s+العفة|كف\s+مريم/i)?.[0];
   const arCoreWords = vitexName || (vitaminPhraseMatch
     ? cleanText(vitaminPhraseMatch[0]).replace(/\s+/g, ' ')
-    : (brand && arTokens.length >= 2 ? arTokens.slice(1, 3) : arTokens.slice(0, 2)).join(' '));
+    : arTokens.slice(0, 2).join(' '));
   const arFallback = arTokens.slice(0, 2).join(' ') || titleAr.slice(0, 25);
   const arTopic = cleanText(arCoreWords || arFallback);
 
@@ -765,28 +810,50 @@ function buildProductSearchQueries(product, attrs) {
     ...(enIngredient.toLowerCase().includes('vitamin ') ? [enIngredient.toLowerCase()] : []),
   ]));
   const genericAnchorStop = new Set(['فيتامين', 'vitamin', 'حبوب', 'كبسولات', 'مكمل', 'مكملات']);
-  const specificAnchors = rawAnchors.filter((t) => !genericAnchorStop.has(t) && (t.length >= 3 || /^[abcdek]\d{1,2}$/i.test(t) || /^[\u0621-\u064A]\d$/i.test(t)));
+  const specificAnchors = rawAnchors.filter((t) => !genericAnchorStop.has(t) && (t.length >= 3 || /^[abcdek]\d{1,2}$/i.test(t) || /^[\u0621-\u064A]\d$/i.test(t) || /^[a-z]{2}-?\d[a-z]?$/i.test(t)));
 
   // Keep vitamin+letter compound match like "فيتامين د" when specific token is single Arabic letter
   if (/فيتامين\s+د/i.test(arTopic)) {
     specificAnchors.push('فيتامين د', 'فيتامين دال', 'vitamin d');
   }
 
+  const formAnchorEn = attrs.form === 'tablet' ? 'tablets' : attrs.form === 'softgel' ? 'softgels' : 'capsules';
+  const formAnchorAr = attrs.form === 'tablet' ? 'أقراص' : 'كبسولات';
+  const hasContextWordEn = /\b(?:supplement|vitamin|vitamins|capsule|capsules|tablet|tablets|softgel|softgels)\b/i.test(enBrandPlusCore);
+  const enAutocompleteQuery = cleanText(
+    hasContextWordEn ? enBrandPlusCore : `${enBrandPlusCore} supplement ${formAnchorEn}`
+  ).slice(0, 65);
+  const arAutocompleteQuery = cleanText(
+    /(?:مكمل|فيتامين|كبسول|قرص|أقراص)/.test(arTopic) ? `سعر ${arTopic}` : `مكمل ${arTopic} ${formAnchorAr}`
+  ).slice(0, 65);
+  const arNewsQuery = cleanText(`${brand ? `${brand} ` : ''}${arTopic} مكمل غذائي`).slice(0, 65);
+  const enWikiQuery = cleanText(
+    /\b(?:vitamin|magnesium|chasteberry|vitex|carnitine|multimineral)\b/i.test(enIngredient)
+      ? enIngredient
+      : `${enIngredient} supplement`
+  ).slice(0, 55);
+
   return {
     arTopic,
     arBroadQuery: arTopic.split(' ').length === 1 ? `حبوب ${arTopic}` : arTopic,
+    arAutocompleteQuery,
     arPriceQuery: `سعر ${arTopic}`,
     arBenefitsQuery: `فوائد ${arTopic}`,
     arUsageQuery: `متى يؤخذ ${arTopic}`,
+    arNewsQuery,
+    enWikiQuery,
     enBrandPlusCore,
+    enAutocompleteQuery,
     enIngredient,
     enStrengthQuery,
-    anchorTokens: specificAnchors.length > 0 ? Array.from(new Set(specificAnchors)) : rawAnchors.filter((t) => t.length >= 3),
+    anchorTokens: specificAnchors.length > 0 ? Array.from(new Set(specificAnchors)) : rawAnchors.filter((t) => t.length >= 2),
   };
 }
 
 function filterRelevantSearchSuggestions(list, product, attrs, anchorTokens = []) {
-  const titleLower = `${product.title || ''} ${product.titleEn || ''} ${attrs.brandDisplay || ''} ${product.ingredients || ''} ${product.category?.name || ''}`.toLowerCase();
+  const titleLower = normalizeSupplementTypos(
+    `${product.title || ''} ${product.titleEn || ''} ${attrs.brandDisplay || ''} ${product.ingredients || ''} ${product.category?.name || ''}`
+  ).toLowerCase();
   const isVitex = /\bvitex\b|فيتكس/.test(titleLower);
   const isVitD = /\bvitamin\s*d|\bd3\b|فيتامين\s*د/i.test(titleLower);
   const hasK2InProduct = /\bk2\b|\bmk[\s-]*7\b|ك\s*2|ك٢/i.test(titleLower);
@@ -796,7 +863,8 @@ function filterRelevantSearchSuggestions(list, product, attrs, anchorTokens = []
       .filter(Boolean)
   );
   const packNumbers = new Set(attrs.packCounts.map((count) => count.match(/\d+/)?.[0]).filter(Boolean));
-  const productBrandLow = (attrs.brandNormalized || '').trim();
+  const productBrandDisplay = cleanText(attrs.brandDisplay || '');
+  const productBrandMeta = detectBrandAndOrigin(productBrandDisplay, product.title, product.titleEn);
   const fallbackAnchors = anchorTokens.length ? anchorTokens : buildProductSearchQueries(product, attrs).anchorTokens;
 
   const wrongForms = [];
@@ -805,6 +873,12 @@ function filterRelevantSearchSuggestions(list, product, attrs, anchorTokens = []
   } else if (attrs.form === 'tablet') {
     wrongForms.push('gummy', 'gummies', 'liquid', 'drops', 'syrup', 'softgel', 'علكة', 'شراب', 'قطرات');
   }
+
+  const knownCompetingBrands = [
+    'solaray', 'solari', 'now foods', 'doctors best', "doctor's best", 'dr best', 'dr. best',
+    'dr tobias', 'dr. tobias', 'dr whitaker', 'dr. whitaker', 'bluebonnet', 'blue bonnet',
+    "nature's bounty", "nature's way", 'nature made', 'carlson', 'nordic naturals', 'solgar', 'california gold',
+  ];
 
   const out = [];
   const seen = new Set();
@@ -815,6 +889,7 @@ function filterRelevantSearchSuggestions(list, product, attrs, anchorTokens = []
     if ((val.includes('(') && !val.includes(')')) || (val.includes(')') && !val.includes('('))) continue;
     const lower = val.toLowerCase();
 
+    if (!isSupplementDomainRelevant(val)) continue;
     if (isVitex && (lower.includes('vitix') || lower.includes('بهاق'))) continue;
     if (isVitex && /\bextract\b|مستخلص/i.test(lower) && !/\bextract\b|مستخلص/i.test(titleLower)) continue;
     if (isVitex && /\b(?:fertility|infertility|pregnan\w*|ovulation|conceive)\b|للحمل|للعقم|للخصوبة|للتبويض/i.test(lower)) continue;
@@ -835,15 +910,42 @@ function filterRelevantSearchSuggestions(list, product, attrs, anchorTokens = []
     // Reject conflicting dosage forms (e.g., gummies / liquid when bottle is softgels)
     if (wrongForms.some((f) => lower.includes(f))) continue;
 
-    // Reject competing supplement brand names mentioned in someone else's brand search
-    if (productBrandLow && /(solaray|now foods|doctors best|doctor's best|nature's bounty|nature made|carlson|nordic naturals|solgar|california gold)/i.test(lower) && !lower.includes(productBrandLow.split(' ')[0])) {
-      continue;
+    // Reject competing supplement brands while accepting canonical aliases of the product's own brand
+    if (productBrandMeta.brandGroup) {
+      const lowerNorm = normalizeMatchText(val);
+      const mentionedBrand = knownCompetingBrands.find((b) => lowerNorm.includes(normalizeMatchText(b)));
+      if (mentionedBrand && !areBrandsEquivalent(productBrandMeta.detectedBrand || productBrandDisplay, mentionedBrand)) {
+        continue;
+      }
     }
 
     if (fallbackAnchors.length > 0 && !fallbackAnchors.some((tok) => lower.includes(tok))) continue;
     if (seen.has(lower)) continue;
     seen.add(lower);
     out.push(val);
+  }
+  return out;
+}
+
+function filterRelevantWebReferences(refs, product = null, attrs = null) {
+  if (!Array.isArray(refs) || refs.length === 0) return [];
+  const resolvedAttrs = attrs || (product ? extractSupplementAttributes(product) : {});
+  const brandDisplay = cleanText(resolvedAttrs?.brandDisplay || '');
+  const brandMeta = detectBrandAndOrigin(brandDisplay, product?.title, product?.titleEn);
+
+  const out = [];
+  const seen = new Set();
+  for (const item of refs) {
+    const title = cleanText(item?.title || item);
+    if (!title || !isSupplementDomainRelevant(title)) continue;
+    if (brandMeta.brandGroup) {
+      const candMeta = detectBrandAndOrigin('', title, title);
+      if (candMeta.isCanonical && candMeta.brandGroup !== brandMeta.brandGroup) continue;
+    }
+    const key = title.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(typeof item === 'string' ? { title } : item);
   }
   return out;
 }
@@ -899,7 +1001,9 @@ function buildInternalLinksSuggestions(product, similarProducts, blogs = []) {
   }
   for (const sim of (similarProducts || []).slice(0, 2)) {
     links.push({
-      type: sim.relationType === 'variant_difference' ? 'variant_product' : 'similar_product',
+      type: sim.relationType === 'potential_duplicate' || sim.tag === 'duplicate_warning'
+        ? 'duplicate_warning'
+        : (sim.relationType === 'variant_difference' ? 'variant_product' : 'similar_product'),
       url: sim.url,
       title: sim.title,
       anchor: sim.differences?.length
@@ -1019,11 +1123,15 @@ function trimWordBoundary(text, maxLen) {
 
 function buildOpenSearchSeoSuggestion(product, auditItem, research) {
   const attrs = auditItem.attributes;
-  const brand = attrs.brandDisplay;
+  const rawBrand = cleanText(attrs.brandDisplay);
+  const brandOriginMeta = detectBrandAndOrigin(rawBrand, product.title, product.titleEn);
+  const brand = isPlaceholderBrand(rawBrand) ? brandOriginMeta.detectedBrand : rawBrand;
   const cleanTitle = cleanText(product.title)
     .replace(/\s*\|\s*The\s*VitaHub\s*$/i, '')
-    .replace(/\s*-\s*The\s*VitaHub\s*$/i, '');
-  const cleanTitleEn = cleanText(product.titleEn || cleanTitle);
+    .replace(/\s*-\s*The\s*VitaHub\s*$/i, '')
+    .replace(/\s*\|\s*Other\s*$/i, '');
+  const cleanTitleEn = cleanText(product.titleEn || cleanTitle)
+    .replace(/\s*\|\s*Other\s*$/i, '');
 
   // Storefront appends " | Brand" (if missing from seoTitle) + " | The VitaHub" (14 chars), keep total <= 62 core title
   const needsBrandSuffix = Boolean(brand && !isBrandPresentInText(cleanTitle, brand));
@@ -1045,12 +1153,39 @@ function buildOpenSearchSeoSuggestion(product, auditItem, research) {
   const brandSuffixAr = brand && !isBrandPresentInText(cleanTitle, brand) ? ` من ${brand}` : '';
   const brandSuffixEn = brand && !isBrandPresentInText(cleanTitleEn, brand) ? ` by ${brand}` : '';
   const facts = parseJsonSafe(product.supplementFacts);
-  const firstFact = (Array.isArray(facts) ? facts : facts?.rows)?.find((fact) => {
+  const factRows = Array.isArray(facts) ? facts : facts?.rows;
+  const firstFact = factRows?.find((fact) => {
     const amount = cleanText(fact?.amount_en || fact?.amount);
     return /^\d+(?:[.,]\d+)?\s*(?:mg|mcg|g|iu|ml)\b/i.test(amount);
   });
-  const factAr = firstFact ? cleanText(`${firstFact.name_ar || firstFact.name || ''} ${firstFact.amount_ar || firstFact.amount}`) : '';
-  const factEn = firstFact ? cleanText(`${firstFact.name_en || firstFact.name || ''} ${firstFact.amount_en || firstFact.amount}`) : '';
+  const factTextCombined = (Array.isArray(factRows) ? factRows : [])
+    .map((r) => `${r?.name_en || r?.name || ''} ${r?.amount_en || r?.amount || ''}`)
+    .join(' ');
+  const expectedCounts = attrs.packCounts.map((c) => c.match(/\d+/)?.[0]).filter(Boolean);
+  let factsCompatible = Boolean(firstFact) && research?.factsVerified !== false;
+  if (factsCompatible && firstFact) {
+    const factCompat = validateLabelCandidateCompatibility({
+      targetForm: attrs.form,
+      targetBrandMeta: brandOriginMeta,
+      targetTitle: `${cleanTitle} ${cleanTitleEn}`,
+      expectedCounts,
+      candidateTitle: cleanTitleEn,
+      candidateText: `${factTextCombined} ${facts?.servingSize || ''} ${facts?.servingsPerContainer || ''}`,
+      candidateServings: facts?.servingsPerContainer || null,
+      candidateServingSize: facts?.servingSize || null,
+      requireStrictMatch: false,
+    });
+    if (!factCompat.ok) {
+      factsCompatible = false;
+    }
+  }
+  const factAr = factsCompatible && firstFact
+    ? cleanText(`${firstFact.name_ar || firstFact.name || ''} ${firstFact.amount_ar || firstFact.amount}`)
+    : '';
+  const factEn = factsCompatible && firstFact
+    ? cleanText(`${firstFact.name_en || firstFact.name || ''} ${firstFact.amount_en || firstFact.amount}`)
+    : '';
+
   let seoDesc = cleanText(
     factAr && factAr.length <= 36
       ? `${cleanTitle}${brandSuffixAr} في The VitaHub مصر. الحصة تحتوي على ${factAr}. اطّلع على الاستخدام والمحاذير.`
@@ -1109,11 +1244,17 @@ function buildOpenSearchSeoSuggestion(product, auditItem, research) {
   ].filter(Boolean), /[,،]/g);
 
   const existingDesc = cleanText(product.desc);
-  const isWeakDesc = !existingDesc || existingDesc.length < 260 || existingDesc.includes('خيار عملي لمقارنة المنتج');
+  const hasIssueMismatch = Array.isArray(auditItem.issues) && auditItem.issues.some((iss) =>
+    iss.code?.startsWith('mismatch_') || iss.code === 'boilerplate_content' || iss.code === 'weak_content'
+  );
+  const isWeakDesc =
+    !existingDesc ||
+    existingDesc.length < 260 ||
+    existingDesc.includes('خيار عملي لمقارنة المنتج') ||
+    hasIssueMismatch;
   const ingredientsSummary = cleanText(product.ingredients);
   const usageSummary = cleanText(product.usage);
 
-  const brandOriginMeta = detectBrandAndOrigin(brand, cleanTitle, cleanTitleEn);
   const originLabel = brandOriginMeta.isEgyptianBrand
     ? 'منتج مصري أصلي'
     : brandOriginMeta.countryAr
@@ -1121,7 +1262,7 @@ function buildOpenSearchSeoSuggestion(product, auditItem, research) {
       : 'مكمل غذائي أصلي';
 
   const fallbackRichDesc = [
-    `${cleanTitle}${brand ? ` من ${brand}` : ''} — ${originLabel} في قسم ${product.category?.name || 'المكملات الغذائية'} مطابق للمواصفات الرسمية المدونة على العبوة.`,
+    `${cleanTitle}${brandSuffixAr} — ${originLabel} في قسم ${product.category?.name || 'المكملات الغذائية'} مطابق للمواصفات الرسمية المدونة على العبوة.`,
     '',
     'أبرز مواصفات وتركيبة العبوة:',
     `- التركيز والحجم الموثق: ${attrs.strengths.length ? attrs.strengths.join(' / ') : 'بحسب ملصق العبوة الرسمي'}${attrs.packCounts.length ? ` — ${attrs.packCounts[0]}` : ''}.`,
@@ -1163,43 +1304,55 @@ async function generateSeoSuggestionForProduct(product, auditItem, settings, opt
   const enableYahoo = settings?.seo_enable_yahoo !== false;
   const enableWikiNews = settings?.seo_enable_wiki_news !== false;
 
-  const exactProductQuery = cleanText(product.titleEn || product.title).slice(0, 100);
+  const exactProductQuery = normalizeSupplementTypos(cleanText(product.titleEn || product.title)).slice(0, 100);
   const [
     gExactProduct,
     gArMain,
+    gArContext,
     gArPrice,
     gArBenefits,
     gArUsage,
     gEnBrand,
+    gEnContext,
     gEnStrength,
     gShopping,
     ddgList,
     yahooList,
-    newsRss,
-    wikiAr,
-    wikiEn,
+    newsRssRaw,
+    wikiArRaw,
+    wikiEnRaw,
     customRefs,
   ] = await Promise.all([
     enableGoogleWeb ? fetchGoogleAutocomplete(exactProductQuery, { hl: /[\u0600-\u06FF]/.test(exactProductQuery) ? 'ar' : 'en', gl }) : Promise.resolve([]),
     enableGoogleWeb ? fetchGoogleAutocomplete(queries.arBroadQuery, { hl: 'ar', gl }) : Promise.resolve([]),
+    enableGoogleWeb && queries.arAutocompleteQuery !== queries.arBroadQuery
+      ? fetchGoogleAutocomplete(queries.arAutocompleteQuery, { hl: 'ar', gl })
+      : Promise.resolve([]),
     enableGoogleWeb ? fetchGoogleAutocomplete(queries.arPriceQuery, { hl: 'ar', gl }) : Promise.resolve([]),
     enableGoogleWeb ? fetchGoogleAutocomplete(queries.arBenefitsQuery, { hl: 'ar', gl }) : Promise.resolve([]),
     enableGoogleWeb ? fetchGoogleAutocomplete(queries.arUsageQuery, { hl: 'ar', gl }) : Promise.resolve([]),
     enableGoogleWeb ? fetchGoogleAutocomplete(queries.enBrandPlusCore, { hl: 'en', gl }) : Promise.resolve([]),
+    enableGoogleWeb && queries.enAutocompleteQuery !== queries.enBrandPlusCore
+      ? fetchGoogleAutocomplete(queries.enAutocompleteQuery, { hl: 'en', gl })
+      : Promise.resolve([]),
     enableGoogleWeb && queries.enStrengthQuery !== queries.enIngredient
       ? fetchGoogleAutocomplete(queries.enStrengthQuery, { hl: 'en', gl })
       : Promise.resolve([]),
-    enableGoogleShop ? fetchGoogleAutocomplete(queries.enStrengthQuery || queries.enBrandPlusCore, { hl: 'en', gl, ds: 'sh' }) : Promise.resolve([]),
-    enableDdg ? fetchDuckDuckGoSuggest(queries.enStrengthQuery || queries.enBrandPlusCore) : Promise.resolve([]),
-    enableYahoo ? fetchYahooSuggest(queries.enBrandPlusCore) : Promise.resolve([]),
-    enableWikiNews ? fetchGoogleNewsRss(queries.arTopic, { hl: 'ar', gl: gl.toUpperCase() }) : Promise.resolve([]),
+    enableGoogleShop ? fetchGoogleAutocomplete(queries.enAutocompleteQuery || queries.enStrengthQuery || queries.enBrandPlusCore, { hl: 'en', gl, ds: 'sh' }) : Promise.resolve([]),
+    enableDdg ? fetchDuckDuckGoSuggest(queries.enAutocompleteQuery || queries.enStrengthQuery || queries.enBrandPlusCore) : Promise.resolve([]),
+    enableYahoo ? fetchYahooSuggest(queries.enAutocompleteQuery || queries.enBrandPlusCore) : Promise.resolve([]),
+    enableWikiNews ? fetchGoogleNewsRss(queries.arNewsQuery || queries.arTopic, { hl: 'ar', gl: gl.toUpperCase() }) : Promise.resolve([]),
     enableWikiNews ? fetchWikipediaOpenSearch(queries.arTopic, 'ar') : Promise.resolve([]),
-    enableWikiNews ? fetchWikipediaOpenSearch(queries.enIngredient, 'en') : Promise.resolve([]),
+    enableWikiNews ? fetchWikipediaOpenSearch(queries.enWikiQuery || queries.enIngredient, 'en') : Promise.resolve([]),
     options?.customUrlsText ? fetchCustomReferenceUrls(options.customUrlsText) : Promise.resolve([]),
   ]);
 
+  const newsRss = filterRelevantWebReferences(newsRssRaw, product, attrs);
+  const wikiAr = filterRelevantWebReferences(wikiArRaw, product, attrs);
+  const wikiEn = filterRelevantWebReferences(wikiEnRaw, product, attrs);
+
   const googleWebSuggestions = filterRelevantSearchSuggestions(
-    [...gExactProduct, ...gArMain, ...gEnBrand, ...gEnStrength, ...gArPrice],
+    [...gExactProduct, ...gArMain, ...gArContext, ...gEnBrand, ...gEnContext, ...gEnStrength, ...gArPrice],
     product,
     attrs,
     queries.anchorTokens
@@ -1250,6 +1403,7 @@ async function generateSeoSuggestionForProduct(product, auditItem, settings, opt
   ).slice(0, 14);
 
   const research = {
+    factsVerified: options?.factsVerified,
     primaryKeyword,
     secondaryKeywords,
     longTailKeywords,
@@ -1539,6 +1693,7 @@ module.exports = {
   extractSupplementAttributes,
   buildProductSearchQueries,
   filterRelevantSearchSuggestions,
+  filterRelevantWebReferences,
   buildSimilarProductsMap,
   auditSingleProduct,
   runCatalogSeoAudit,
